@@ -14,6 +14,7 @@ from backtest.models.simulation import (
     AlgorithmBinding,
     AlgorithmState,
     BalanceSnapshot,
+    PendingOrderSnapshot,
     PositionMode,
     PositionSnapshot,
     SimulationContext,
@@ -54,6 +55,17 @@ class _AccountState:
     positions: List[_Position] = field(default_factory=list)
 
 
+@dataclass
+class _PendingOrder:
+    id: UUID
+    binding: AlgorithmBinding
+    action: TradingAction
+    limit_price: Decimal
+    created_at: datetime
+    prepaid_fees: Decimal
+    bars_waited: int = 0
+
+
 class SimulationEngine:
     """Execute isolated runs without exposing future bars to algorithms."""
 
@@ -67,6 +79,8 @@ class SimulationEngine:
         self._trades: List[Dict[str, Any]] = []
         self._stopped_early = False
         self._last_market_bar: Dict[Tuple[UUID, str], BarData] = {}
+        self._pending_orders: List[_PendingOrder] = []
+        self._order_history: List[Dict[str, Any]] = []
 
     def run(self, simulation_run: Optional[SimulationRun] = None) -> SimulationResult:
         """Execute a complete run and return its metrics and audit records."""
@@ -107,10 +121,7 @@ class SimulationEngine:
         while index < len(unique_events):
             current_timestamp = unique_events[index][0]
             simultaneous: List[Tuple[datetime, UUID, str, BarData]] = []
-            while (
-                index < len(unique_events)
-                and unique_events[index][0] == current_timestamp
-            ):
+            while index < len(unique_events) and unique_events[index][0] == current_timestamp:
                 simultaneous.append(unique_events[index])
                 index += 1
 
@@ -120,25 +131,21 @@ class SimulationEngine:
                 self._apply_overnight_fees(broker_id, pair_code, bar)
                 self._histories.setdefault((broker_id, pair_code), []).append(bar)
                 self._process_exits(bar, broker_id, pair_code)
+                self._process_pending_orders(bar, broker_id, pair_code)
                 self._last_market_bar[(broker_id, pair_code)] = bar
 
             states = []
             simultaneous_by_key = {
-                (broker_id, pair_code): bar
-                for _, broker_id, pair_code, bar in simultaneous
+                (broker_id, pair_code): bar for _, broker_id, pair_code, bar in simultaneous
             }
             for binding in simulation_run.bindings:
-                bar = simultaneous_by_key.get(
-                    (binding.broker_id, binding.pair_code)
-                )
+                bar = simultaneous_by_key.get((binding.broker_id, binding.pair_code))
                 if bar is not None:
                     states.append(
                         (
                             binding,
                             bar,
-                            tuple(binding.algorithm.on_bar(
-                                self._algorithm_state(binding, bar)
-                            )),
+                            tuple(binding.algorithm.on_bar(self._algorithm_state(binding, bar))),
                         )
                     )
             for binding, bar, actions in states:
@@ -150,7 +157,15 @@ class SimulationEngine:
                 break
 
         if current_timestamp is not None:
+            for order in list(self._pending_orders):
+                self._cancel_order(order, current_timestamp, "end_of_run")
             self._close_all(current_timestamp)
+            self._balance_history = [
+                record
+                for record in self._balance_history
+                if record["timestamp"] != current_timestamp.isoformat()
+            ]
+            self._record_balances(current_timestamp)
         for binding in simulation_run.bindings:
             binding.algorithm.on_end()
         return self._build_result(simulation_run)
@@ -164,8 +179,7 @@ class SimulationEngine:
             for configuration in self.context.accounts
         }
         self._rules = {
-            (rules.broker_id, rules.pair_code): rules
-            for rules in self.context.trading_rules
+            (rules.broker_id, rules.pair_code): rules for rules in self.context.trading_rules
         }
         self._pairs = {pair.pair_code: pair for pair in self.context.trading_pairs}
         self._histories = {}
@@ -173,6 +187,8 @@ class SimulationEngine:
         self._trades = []
         self._stopped_early = False
         self._last_market_bar = {}
+        self._pending_orders = []
+        self._order_history = []
 
     def _initialize_algorithms(self) -> None:
         for binding in self._active_bindings:
@@ -211,15 +227,30 @@ class SimulationEngine:
             pair=pair,
             account=account,
             current_bar=bar,
-            history=tuple(
-                self._histories.get((binding.broker_id, binding.pair_code), [bar])
-            ),
-            market_history={
-                key: tuple(bars) for key, bars in self._histories.items()
-            },
+            history=tuple(self._histories.get((binding.broker_id, binding.pair_code), [bar])),
+            market_history={key: tuple(bars) for key, bars in self._histories.items()},
             balance=balance,
             positions=positions,
             parameters=parameters,
+            pending_orders=tuple(
+                PendingOrderSnapshot(
+                    id=order.id,
+                    account_id=order.binding.account_id,
+                    broker_id=order.binding.broker_id,
+                    pair_code=order.binding.pair_code,
+                    algorithm_id=order.binding.id,
+                    side=order.action.side,
+                    volume=order.action.volume,
+                    limit_price=order.limit_price,
+                    stop_loss=order.action.stop_loss,
+                    take_profit=order.action.take_profit,
+                    created_at=order.created_at,
+                    bars_waited=order.bars_waited,
+                    expires_after_bars=order.action.expires_after_bars,
+                )
+                for order in self._pending_orders
+                if order.binding.account_id == binding.account_id
+            ),
         )
 
     def _apply_action(
@@ -230,16 +261,184 @@ class SimulationEngine:
         timestamp: datetime,
     ) -> None:
         if action.action_type == ActionType.OPEN:
-            self._open_position(binding, action, bar, timestamp)
+            if action.limit_price is not None:
+                self._submit_limit_order(binding, action, timestamp)
+            else:
+                self._open_position(binding, action, bar, timestamp)
         elif action.action_type == ActionType.CLOSE:
             self._close_position(binding, action, bar.close, timestamp)
         elif action.action_type == ActionType.MODIFY:
             self._modify_position(binding, action)
         elif action.action_type == ActionType.CANCEL:
-            raise NotImplementedError(
-                "CANCEL requires pending-order support; the event engine only "
-                "uses market actions"
+            order = next(
+                (
+                    order
+                    for order in self._pending_orders
+                    if order.id == action.order_id
+                    and order.binding.account_id == binding.account_id
+                    and order.binding.broker_id == binding.broker_id
+                    and order.binding.pair_code == binding.pair_code
+                    and order.binding.id == binding.id
+                ),
+                None,
             )
+            if order is None:
+                raise ValueError("cancel rejected: no matching pending order")
+            self._cancel_order(order, timestamp, "requested")
+
+    @staticmethod
+    def _validate_protection(action: TradingAction, entry_price: Decimal) -> None:
+        if action.stop_loss is not None and (entry_price - action.stop_loss) * action.side <= 0:
+            raise ValueError("stop_loss must be on the losing side of entry")
+        if action.take_profit is not None and (action.take_profit - entry_price) * action.side <= 0:
+            raise ValueError("take_profit must be on the profitable side of entry")
+
+    def _submit_limit_order(
+        self, binding: AlgorithmBinding, action: TradingAction, timestamp: datetime
+    ) -> None:
+        price = action.limit_price
+        if price is None:
+            raise ValueError("a limit order requires limit_price")
+        self._validate_protection(action, price)
+        account = self._require_account(binding.account_id)
+        rules = self._require_rules(binding.broker_id, binding.pair_code)
+        pair = self._require_pair(binding.pair_code)
+        valid, error = rules.validate_order(
+            action.volume,
+            price,
+            Decimal("Infinity"),
+            action.side > 0,
+            pair.contract_size * pair.multiplying_factor,
+        )
+        if not valid:
+            raise ValueError("limit order rejected: {}".format(error))
+        fees = self._fees(rules, FeeTiming.ON_CREATE, action.volume, price, pair)
+        if fees > self._available_balance(binding.account_id):
+            raise ValueError("limit order rejected: insufficient funds for creation fee")
+        account.cash -= fees
+        order = _PendingOrder(
+            id=uuid4(),
+            binding=binding,
+            action=action,
+            limit_price=price,
+            created_at=timestamp,
+            prepaid_fees=fees,
+        )
+        self._pending_orders.append(order)
+        self._record_order_event(order, timestamp, "PENDING", "submitted")
+
+    def _record_order_event(
+        self,
+        order: _PendingOrder,
+        timestamp: datetime,
+        status: str,
+        reason: str,
+        fill_price: Optional[Decimal] = None,
+    ) -> None:
+        self._order_history.append(
+            {
+                "order_id": str(order.id),
+                "timestamp": timestamp.isoformat(),
+                "created_at": order.created_at.isoformat(),
+                "account_id": str(order.binding.account_id),
+                "broker_id": str(order.binding.broker_id),
+                "pair_code": order.binding.pair_code,
+                "algorithm_id": order.binding.id,
+                "side": order.action.side,
+                "volume": str(order.action.volume),
+                "limit_price": str(order.limit_price),
+                "stop_loss": (
+                    str(order.action.stop_loss) if order.action.stop_loss is not None else None
+                ),
+                "take_profit": (
+                    str(order.action.take_profit) if order.action.take_profit is not None else None
+                ),
+                "expires_after_bars": order.action.expires_after_bars,
+                "bars_waited": order.bars_waited,
+                "status": status,
+                "reason": reason,
+                "fill_price": str(fill_price) if fill_price is not None else None,
+                "prepaid_fees": str(order.prepaid_fees),
+            }
+        )
+
+    def _cancel_order(self, order: _PendingOrder, timestamp: datetime, reason: str) -> None:
+        rules = self._require_rules(order.binding.broker_id, order.binding.pair_code)
+        pair = self._require_pair(order.binding.pair_code)
+        fees = self._fees(rules, FeeTiming.ON_CANCEL, order.action.volume, order.limit_price, pair)
+        self._require_account(order.binding.account_id).cash -= fees
+        order.prepaid_fees += fees
+        self._pending_orders.remove(order)
+        self._record_order_event(order, timestamp, "CANCELLED", reason)
+
+    def _process_pending_orders(self, bar: BarData, broker_id: UUID, pair_code: str) -> None:
+        for order in list(self._pending_orders):
+            if (order.binding.broker_id, order.binding.pair_code) != (broker_id, pair_code):
+                continue
+            order.bars_waited += 1
+            touched = (
+                bar.low <= order.limit_price
+                if order.action.side > 0
+                else bar.high >= order.limit_price
+            )
+            if touched:
+                price = (
+                    min(bar.open, order.limit_price)
+                    if order.action.side > 0
+                    else max(bar.open, order.limit_price)
+                )
+                account = self._require_account(order.binding.account_id)
+                rules = self._require_rules(broker_id, pair_code)
+                pair = self._require_pair(pair_code)
+                valid, error = rules.validate_order(
+                    order.action.volume,
+                    price,
+                    Decimal("Infinity"),
+                    order.action.side > 0,
+                    pair.contract_size * pair.multiplying_factor,
+                )
+                if not valid:
+                    self._pending_orders.remove(order)
+                    self._record_order_event(
+                        order, bar.timestamp, "REJECTED", "trading_rules: {}".format(error)
+                    )
+                    continue
+                fees = self._fees(rules, FeeTiming.ON_FILL, order.action.volume, price, pair)
+                margin = self._resulting_margin(
+                    account, order.binding, order.action, price, rules, pair
+                )
+                if account.cash - fees < margin:
+                    self._pending_orders.remove(order)
+                    self._record_order_event(
+                        order, bar.timestamp, "REJECTED", "insufficient_margin"
+                    )
+                    continue
+                position = self._open_position(
+                    order.binding,
+                    order.action,
+                    bar,
+                    bar.timestamp,
+                    execution_price=price,
+                    prepaid_fees=order.prepaid_fees,
+                )
+                self._pending_orders.remove(order)
+                self._record_order_event(order, bar.timestamp, "FILLED", "limit_touched", price)
+                if position is not None:
+                    filled_at_open = (
+                        bar.open <= order.limit_price
+                        if order.action.side > 0
+                        else bar.open >= order.limit_price
+                    )
+                    self._check_position_exit(
+                        position,
+                        bar,
+                        allow_intrabar_tp=filled_at_open,
+                        check_open_gap=filled_at_open,
+                    )
+                continue
+            expiry = order.action.expires_after_bars
+            if expiry is not None and order.bars_waited >= expiry:
+                self._cancel_order(order, bar.timestamp, "expired")
 
     def _open_position(
         self,
@@ -247,13 +446,18 @@ class SimulationEngine:
         action: TradingAction,
         bar: BarData,
         timestamp: datetime,
-    ) -> None:
+        execution_price: Optional[Decimal] = None,
+        prepaid_fees: Optional[Decimal] = None,
+    ) -> Optional[_Position]:
+        price = execution_price if execution_price is not None else bar.close
+        if prepaid_fees is None:
+            self._validate_protection(action, price)
         account_state = self._require_account(binding.account_id)
         rules = self._require_rules(binding.broker_id, binding.pair_code)
         pair = self._require_pair(binding.pair_code)
         valid, error = rules.validate_order(
             action.volume,
-            bar.close,
+            price,
             Decimal("Infinity"),
             action.side > 0,
             pair.contract_size * pair.multiplying_factor,
@@ -261,16 +465,16 @@ class SimulationEngine:
         if not valid:
             raise ValueError("order rejected: {}".format(error))
 
-        fees = self._fees(rules, FeeTiming.ON_CREATE, action.volume, bar.close, pair)
-        fees += self._fees(rules, FeeTiming.ON_FILL, action.volume, bar.close, pair)
+        fees = self._fees(rules, FeeTiming.ON_FILL, action.volume, price, pair)
+        if prepaid_fees is None:
+            fees += self._fees(rules, FeeTiming.ON_CREATE, action.volume, price, pair)
         resulting_margin = self._resulting_margin(
-            account_state, binding, action, bar.close, rules, pair
+            account_state, binding, action, price, rules, pair
         )
         if account_state.cash - fees - resulting_margin < 0:
-            raise ValueError(
-                "order rejected: insufficient funds after margin and fill fees"
-            )
+            raise ValueError("order rejected: insufficient funds after margin and fill fees")
         account_state.cash -= fees
+        entry_fees = fees + (prepaid_fees or Decimal("0"))
         signed_volume = action.volume * Decimal(action.side)
         mode = account_state.configuration.position_mode
         existing: Optional[_Position] = None
@@ -285,59 +489,64 @@ class SimulationEngine:
                 None,
             )
         if existing is None:
-            account_state.positions.append(
-                _Position(
+            position = _Position(
+                id=uuid4(),
+                account_id=binding.account_id,
+                broker_id=binding.broker_id,
+                pair_code=binding.pair_code,
+                algorithm_id="netting" if mode == PositionMode.NETTING else binding.id,
+                signed_volume=signed_volume,
+                entry_price=price,
+                open_fees=entry_fees,
+                stop_loss=action.stop_loss,
+                take_profit=action.take_profit,
+                opened_at=timestamp,
+            )
+            account_state.positions.append(position)
+            return position
+
+        before = existing.signed_volume
+        after = before + signed_volume
+        if before * signed_volume < 0:
+            closed = min(abs(before), abs(signed_volume))
+            closing_execution_fees = entry_fees * closed / action.volume
+            self._realize_close(
+                existing,
+                closed,
+                price,
+                timestamp,
+                execution_fees=closing_execution_fees,
+            )
+            remaining = abs(signed_volume) - closed
+            if remaining > 0:
+                position = _Position(
                     id=uuid4(),
                     account_id=binding.account_id,
                     broker_id=binding.broker_id,
                     pair_code=binding.pair_code,
-                    algorithm_id=(
-                        "netting" if mode == PositionMode.NETTING else binding.id
-                    ),
-                    signed_volume=signed_volume,
-                    entry_price=bar.close,
-                    open_fees=fees,
+                    algorithm_id="netting",
+                    signed_volume=remaining * (Decimal(1) if signed_volume > 0 else Decimal(-1)),
+                    entry_price=price,
+                    open_fees=entry_fees * remaining / action.volume,
                     stop_loss=action.stop_loss,
                     take_profit=action.take_profit,
                     opened_at=timestamp,
                 )
-            )
-            return
-
-        before = existing.signed_volume
-        after = before + signed_volume
-        if after == 0:
-            self._realize_close(existing, action.volume, bar.close, timestamp)
-            return
-        if before * signed_volume < 0:
-            closed = min(abs(before), abs(signed_volume))
-            self._realize_close(existing, closed, bar.close, timestamp)
-            remaining = abs(signed_volume) - closed
-            if remaining > 0:
-                account_state.positions.append(
-                    _Position(
-                        id=uuid4(),
-                        account_id=binding.account_id,
-                        broker_id=binding.broker_id,
-                        pair_code=binding.pair_code,
-                        algorithm_id="netting",
-                        signed_volume=remaining
-                        * (Decimal(1) if signed_volume > 0 else Decimal(-1)),
-                        entry_price=bar.close,
-                        open_fees=fees * remaining / action.volume,
-                        stop_loss=action.stop_loss,
-                        take_profit=action.take_profit,
-                        opened_at=timestamp,
-                    )
-                )
+                account_state.positions.append(position)
+                return position
+            return existing if after != 0 else None
         else:
             total = abs(before) + abs(signed_volume)
             existing.entry_price = (
-                abs(before) * existing.entry_price
-                + abs(signed_volume) * bar.close
+                abs(before) * existing.entry_price + abs(signed_volume) * price
             ) / total
             existing.signed_volume = after
-            existing.open_fees += fees
+            existing.open_fees += entry_fees
+            if action.stop_loss is not None:
+                existing.stop_loss = action.stop_loss
+            if action.take_profit is not None:
+                existing.take_profit = action.take_profit
+        return existing
 
     def _close_position(
         self,
@@ -350,8 +559,7 @@ class SimulationEngine:
         candidates = [
             position
             for position in account_state.positions
-            if position.broker_id == binding.broker_id
-            and position.pair_code == binding.pair_code
+            if position.broker_id == binding.broker_id and position.pair_code == binding.pair_code
         ]
         if action.position_id is not None:
             candidates = [p for p in candidates if p.id == action.position_id]
@@ -369,13 +577,9 @@ class SimulationEngine:
             if remaining <= 0 and action.volume != 0:
                 break
         if action.volume > 0 and remaining > 0:
-            raise ValueError(
-                "close rejected: requested volume exceeds open position volume"
-            )
+            raise ValueError("close rejected: requested volume exceeds open position volume")
 
-    def _modify_position(
-        self, binding: AlgorithmBinding, action: TradingAction
-    ) -> None:
+    def _modify_position(self, binding: AlgorithmBinding, action: TradingAction) -> None:
         account_state = self._require_account(binding.account_id)
         position = next(
             (
@@ -398,32 +602,44 @@ class SimulationEngine:
             for position in list(account_state.positions):
                 if position.broker_id != broker_id or position.pair_code != pair_code:
                     continue
-                exit_price: Optional[Decimal] = None
-                reason = ""
-                if position.signed_volume > 0 and position.stop_loss is not None:
-                    if bar.low <= position.stop_loss:
-                        exit_price, reason = position.stop_loss, "stop_loss"
-                if position.signed_volume > 0 and position.take_profit is not None:
-                    if bar.high >= position.take_profit and exit_price is None:
-                        exit_price, reason = position.take_profit, "take_profit"
-                if position.signed_volume < 0 and position.stop_loss is not None:
-                    if bar.high >= position.stop_loss:
-                        exit_price, reason = position.stop_loss, "stop_loss"
-                if position.signed_volume < 0 and position.take_profit is not None:
-                    if bar.low <= position.take_profit and exit_price is None:
-                        exit_price, reason = position.take_profit, "take_profit"
-                if exit_price is not None:
-                    self._realize_close(
-                        position,
-                        abs(position.signed_volume),
-                        exit_price,
-                        bar.timestamp,
-                        reason=reason,
-                    )
+                self._check_position_exit(position, bar)
 
-    def _apply_overnight_fees(
-        self, broker_id: UUID, pair_code: str, bar: BarData
+    def _check_position_exit(
+        self,
+        position: _Position,
+        bar: BarData,
+        allow_intrabar_tp: bool = True,
+        check_open_gap: bool = True,
     ) -> None:
+        is_long = position.signed_volume > 0
+        stop = position.stop_loss
+        target = position.take_profit
+        exit_price: Optional[Decimal] = None
+        reason = ""
+        if check_open_gap:
+            if stop is not None and (bar.open <= stop if is_long else bar.open >= stop):
+                exit_price, reason = bar.open, "stop_loss"
+            elif target is not None and (bar.open >= target if is_long else bar.open <= target):
+                exit_price, reason = bar.open, "take_profit"
+        # When both levels are touched and the open did not settle the order
+        # of execution, assume the adverse level was reached first.
+        if exit_price is None and stop is not None:
+            if bar.low <= stop if is_long else bar.high >= stop:
+                exit_price, reason = stop, "stop_loss"
+        if exit_price is None and target is not None:
+            favorable_price = (bar.high if is_long else bar.low) if allow_intrabar_tp else bar.close
+            if favorable_price >= target if is_long else favorable_price <= target:
+                exit_price, reason = target, "take_profit"
+        if exit_price is not None:
+            self._realize_close(
+                position,
+                abs(position.signed_volume),
+                exit_price,
+                bar.timestamp,
+                reason=reason,
+            )
+
+    def _apply_overnight_fees(self, broker_id: UUID, pair_code: str, bar: BarData) -> None:
         previous = self._last_market_bar.get((broker_id, pair_code))
         if previous is None:
             return
@@ -445,11 +661,20 @@ class SimulationEngine:
                 ) * Decimal(charges)
                 account_state.cash -= fee
                 position.open_fees += fee
+        for order in self._pending_orders:
+            if (order.binding.broker_id, order.binding.pair_code) == (broker_id, pair_code):
+                fee = self._fees(
+                    rules,
+                    FeeTiming.ON_OVERNIGHT_PENDING,
+                    order.action.volume,
+                    previous.close,
+                    pair,
+                ) * Decimal(charges)
+                self._require_account(order.binding.account_id).cash -= fee
+                order.prepaid_fees += fee
 
     @staticmethod
-    def _overnight_boundaries(
-        rules: TradingRules, previous: datetime, current: datetime
-    ) -> int:
+    def _overnight_boundaries(rules: TradingRules, previous: datetime, current: datetime) -> int:
         if rules.overnight_timing == OvernightTiming.ON_PERIOD_CHANGE:
             return max((current.date() - previous.date()).days, 0)
         charge_time = rules.overnight_charge_time
@@ -473,6 +698,7 @@ class SimulationEngine:
         close_price: Decimal,
         timestamp: datetime,
         reason: str = "signal",
+        execution_fees: Decimal = Decimal("0"),
     ) -> None:
         account_state = self._require_account(position.account_id)
         rules = self._require_rules(position.broker_id, position.pair_code)
@@ -481,28 +707,18 @@ class SimulationEngine:
         volume = min(volume, total_volume)
         direction = Decimal(1) if position.signed_volume > 0 else Decimal(-1)
         multiplier = pair.contract_size * pair.multiplying_factor
-        gross_pnl = (
-            (close_price - position.entry_price)
-            * volume
-            * direction
-            * multiplier
-        )
+        gross_pnl = (close_price - position.entry_price) * volume * direction * multiplier
         allocated_open_fees = (
-            position.open_fees * volume / total_volume
-            if total_volume > 0
-            else Decimal("0")
+            position.open_fees * volume / total_volume if total_volume > 0 else Decimal("0")
         )
-        close_fees = self._fees(
-            rules, FeeTiming.ON_CLOSE, volume, close_price, pair
-        )
-        taxable_profit = gross_pnl - allocated_open_fees - close_fees
+        close_fees = self._fees(rules, FeeTiming.ON_CLOSE, volume, close_price, pair)
+        taxable_profit = gross_pnl - allocated_open_fees - execution_fees - close_fees
         tax = (
-            taxable_profit
-            * account_state.configuration.account.tax_regime.withholding_tax_rate
+            taxable_profit * account_state.configuration.account.tax_regime.withholding_tax_rate
             if taxable_profit > 0
             else Decimal("0")
         )
-        net_pnl = gross_pnl - allocated_open_fees - close_fees - tax
+        net_pnl = gross_pnl - allocated_open_fees - execution_fees - close_fees - tax
         # Open fees were debited at entry, so only close-side amounts affect
         # cash here. ``net_pnl`` includes the allocated entry fee for reporting.
         account_state.cash += gross_pnl - close_fees - tax
@@ -519,6 +735,8 @@ class SimulationEngine:
                 "entry_price": str(position.entry_price),
                 "exit_price": str(close_price),
                 "gross_pnl": str(gross_pnl),
+                "open_fees": str(allocated_open_fees),
+                "execution_fees": str(execution_fees),
                 "close_fees": str(close_fees),
                 "withholding_tax": str(tax),
                 "net_pnl": str(net_pnl),
@@ -550,9 +768,7 @@ class SimulationEngine:
         )
 
     @staticmethod
-    def _fee_amount(
-        fee: Fee, volume: Decimal, notional: Decimal, margin: Decimal
-    ) -> Decimal:
+    def _fee_amount(fee: Fee, volume: Decimal, notional: Decimal, margin: Decimal) -> Decimal:
         if fee.fee_type == FeeType.NO_FEE:
             return Decimal("0")
         if fee.fee_type == FeeType.FLAT_PER_VOLUME:
@@ -568,9 +784,7 @@ class SimulationEngine:
     def _close_all(self, timestamp: datetime) -> None:
         for account_state in self._accounts.values():
             for position in list(account_state.positions):
-                bars = self._histories.get(
-                    (position.broker_id, position.pair_code), []
-                )
+                bars = self._histories.get((position.broker_id, position.pair_code), [])
                 if bars:
                     self._realize_close(
                         position,
@@ -600,9 +814,7 @@ class SimulationEngine:
         unrealized = Decimal("0")
         margin = Decimal("0")
         for position in account_state.positions:
-            history = self._histories.get(
-                (position.broker_id, position.pair_code), []
-            )
+            history = self._histories.get((position.broker_id, position.pair_code), [])
             if not history:
                 continue
             pair = self._require_pair(position.pair_code)
@@ -610,11 +822,7 @@ class SimulationEngine:
             price = history[-1].close
             direction = Decimal(1) if position.signed_volume > 0 else Decimal(-1)
             multiplier = pair.contract_size * pair.multiplying_factor
-            unrealized += (
-                (price - position.entry_price)
-                * position.signed_volume
-                * multiplier
-            )
+            unrealized += (price - position.entry_price) * position.signed_volume * multiplier
             margin += rules.calculate_margin_required(
                 abs(position.signed_volume), price, multiplier
             )
@@ -628,9 +836,7 @@ class SimulationEngine:
             equity=account_state.cash + unrealized,
         )
 
-    def _position_snapshot(
-        self, position: _Position, current_price: Decimal
-    ) -> PositionSnapshot:
+    def _position_snapshot(self, position: _Position, current_price: Decimal) -> PositionSnapshot:
         pair = self._require_pair(position.pair_code)
         unrealized = (
             (current_price - position.entry_price)
@@ -670,9 +876,7 @@ class SimulationEngine:
         found = False
         for position in account_state.positions:
             position_pair = self._require_pair(position.pair_code)
-            position_rules = self._require_rules(
-                position.broker_id, position.pair_code
-            )
+            position_rules = self._require_rules(position.broker_id, position.pair_code)
             quantity = abs(position.signed_volume)
             if (
                 account_state.configuration.position_mode == PositionMode.NETTING
@@ -694,17 +898,11 @@ class SimulationEngine:
                         multiplier
                         if position.broker_id == binding.broker_id
                         and position.pair_code == binding.pair_code
-                        else position_pair.contract_size
-                        * position_pair.multiplying_factor
+                        else position_pair.contract_size * position_pair.multiplying_factor
                     ),
                 )
-        if (
-            account_state.configuration.position_mode == PositionMode.HEDGING
-            or not found
-        ):
-            total += rules.calculate_margin_required(
-                action.volume, price, multiplier
-            )
+        if account_state.configuration.position_mode == PositionMode.HEDGING or not found:
+            total += rules.calculate_margin_required(action.volume, price, multiplier)
         return total
 
     def _last_price(self, position: _Position) -> Decimal:
@@ -713,8 +911,7 @@ class SimulationEngine:
 
     def _mark_negative_balance(self, timestamp: datetime) -> None:
         if self.context.stop_on_negative_balance and any(
-            self._balance_snapshot(account_id).equity < 0
-            for account_id in self._accounts
+            self._balance_snapshot(account_id).equity < 0 for account_id in self._accounts
         ):
             self._stopped_early = True
 
@@ -740,6 +937,7 @@ class SimulationEngine:
             completed_at=datetime.now(),
             stopped_early=self._stopped_early,
             context_snapshot=self._context_snapshot(),
+            order_history=tuple(self._order_history),
         )
 
     def _context_snapshot(self) -> Dict[str, Any]:
@@ -761,9 +959,7 @@ class SimulationEngine:
                     "base_asset": account.base_asset.ticker,
                     "initial_balance": str(configured.initial_balance),
                     "position_mode": configured.position_mode.value,
-                    "withholding_tax_rate": str(
-                        account.tax_regime.withholding_tax_rate
-                    ),
+                    "withholding_tax_rate": str(account.tax_regime.withholding_tax_rate),
                 }
             )
         pairs = [
@@ -856,9 +1052,7 @@ class SimulationEngine:
         values: Dict[datetime, Decimal] = {}
         for record in self._balance_history:
             timestamp = datetime.fromisoformat(str(record["timestamp"]))
-            values[timestamp] = values.get(timestamp, Decimal("0")) + Decimal(
-                str(record["equity"])
-            )
+            values[timestamp] = values.get(timestamp, Decimal("0")) + Decimal(str(record["equity"]))
         ordered = [(timestamp, value) for timestamp, value in sorted(values.items())]
         returns = [
             (current / previous - Decimal("1"))
@@ -872,10 +1066,7 @@ class SimulationEngine:
             )
             stddev = variance.sqrt()
             sharpe = (
-                float(mean / stddev)
-                * (self.context.periods_per_year ** 0.5)
-                if stddev != 0
-                else 0.0
+                float(mean / stddev) * (self.context.periods_per_year**0.5) if stddev != 0 else 0.0
             )
         else:
             sharpe = 0.0
@@ -890,9 +1081,7 @@ class SimulationEngine:
                 max_drawdown = drawdown
                 drawdown_start = peak
         max_drawdown_pct = (
-            max_drawdown / drawdown_start * Decimal("100")
-            if drawdown_start
-            else Decimal("0")
+            max_drawdown / drawdown_start * Decimal("100") if drawdown_start else Decimal("0")
         )
         wins = [
             Decimal(str(trade["net_pnl"]))
@@ -909,22 +1098,28 @@ class SimulationEngine:
             "initial_balance": str(initial),
             "final_balance": str(final),
             "payoff": str(payoff),
-            "total_return": str(
-                payoff / initial * Decimal("100") if initial else Decimal("0")
-            ),
+            "total_return": str(payoff / initial * Decimal("100") if initial else Decimal("0")),
             "sharpe_ratio": sharpe,
             "max_drawdown": str(max_drawdown),
             "max_drawdown_pct": str(max_drawdown_pct),
-            "recovery_factor": str(
-                payoff / max_drawdown if max_drawdown else Decimal("0")
-            ),
+            "recovery_factor": str(payoff / max_drawdown if max_drawdown else Decimal("0")),
             "r_squared": r2,
             "trades": len(self._trades),
             "wins": len(wins),
             "losses": len(losses),
             "win_rate": len(wins) / len(self._trades) if self._trades else 0.0,
-            "profit_factor": (
-                str(sum(wins) / abs(sum(losses))) if losses else "0"
+            "profit_factor": (str(sum(wins) / abs(sum(losses))) if losses else "0"),
+            "limit_orders_submitted": sum(
+                event["status"] == "PENDING" for event in self._order_history
+            ),
+            "limit_orders_filled": sum(
+                event["status"] == "FILLED" for event in self._order_history
+            ),
+            "limit_orders_cancelled": sum(
+                event["status"] == "CANCELLED" for event in self._order_history
+            ),
+            "limit_orders_rejected": sum(
+                event["status"] == "REJECTED" for event in self._order_history
             ),
         }
 
@@ -956,9 +1151,7 @@ class SimulationEngine:
             return self._rules[(broker_id, pair_code)]
         except KeyError as exc:
             raise ValueError(
-                "missing trading rules for broker {} and pair {}".format(
-                    broker_id, pair_code
-                )
+                "missing trading rules for broker {} and pair {}".format(broker_id, pair_code)
             ) from exc
 
     def _require_pair(self, pair_code: str) -> TradingPair:

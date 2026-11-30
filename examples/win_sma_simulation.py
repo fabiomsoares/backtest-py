@@ -1,4 +1,4 @@
-"""Run a causal SMA backtest for WIN$NBRL parquet market data.
+"""Run a bounded SMA or two-candle limit backtest for WIN$NBRL parquet data.
 
 Expected parquet fields are datetime/open/high/low/close/volume. ``datetime``
 may also be a timestamp index.
@@ -7,11 +7,10 @@ may also be a timestamp index.
 import argparse
 from decimal import Decimal
 from pathlib import Path
-from typing import List
-
-import pandas as pd
+from typing import List, Optional
 
 from backtest import (
+    Algorithm,
     AlgorithmBinding,
     Asset,
     BarData,
@@ -26,9 +25,10 @@ from backtest import (
     TraderAgent,
     TradingPair,
     TradingRules,
+    TwoCandleLimitAlgorithm,
 )
+from backtest.data.parquet import load_parquet_bars
 from backtest.models.financial_entities import Account, AssetType, TaxRegime
-from backtest.models.market_data import TimeFrame, TimeUnit
 from backtest.models.trading_rules import (
     Fee,
     FeeTiming,
@@ -37,44 +37,24 @@ from backtest.models.trading_rules import (
 )
 
 
-def load_bars(path: str) -> List[BarData]:
-    frame = pd.read_parquet(path)
-    frame.columns = [str(column).lower() for column in frame.columns]
-    if not isinstance(frame.index, pd.DatetimeIndex):
-        time_column = next(
-            (
-                column
-                for column in ("datetime", "timestamp", "date", "time")
-                if column in frame.columns
-            ),
-            None,
-        )
-        if time_column is None:
-            raise ValueError("parquet needs a datetime index or datetime column")
-        frame = frame.set_index(time_column)
-    frame.index = pd.to_datetime(frame.index)
-    required = {"open", "high", "low", "close"}
-    missing = required.difference(frame.columns)
-    if missing:
-        raise ValueError("parquet missing columns: {}".format(sorted(missing)))
-    frame = frame.sort_index()
-    timeframe = TimeFrame(unit=TimeUnit.MINUTE, multiplier=1)
-    return [
-        BarData(
-            symbol="WIN$NBRL",
-            timeframe=timeframe,
-            timestamp=timestamp.to_pydatetime(),
-            open=Decimal(str(row.open)),
-            high=Decimal(str(row.high)),
-            low=Decimal(str(row.low)),
-            close=Decimal(str(row.close)),
-            volume=Decimal(str(row.get("volume", 0))),
-        )
-        for timestamp, row in frame.iterrows()
-    ]
+def load_bars(path: str, max_bars: Optional[int] = 1000) -> List[BarData]:
+    return load_parquet_bars(path, symbol="WIN$NBRL", max_bars=max_bars)
 
 
-def make_context(data_path: str, fast: int, slow: int) -> SimulationContext:
+def make_context(
+    data_path: str,
+    fast: int,
+    slow: int,
+    *,
+    max_bars: Optional[int] = 1000,
+    strategy: str = "sma",
+    entry_offset: Decimal = Decimal("5"),
+    stop_loss_points: Decimal = Decimal("10"),
+    take_profit_points: Decimal = Decimal("10"),
+    point_size: Decimal = Decimal("1"),
+    expire_after_bars: int = 3,
+    volume: Decimal = Decimal("1"),
+) -> SimulationContext:
     brl = Asset("BRL", "Brazilian Real", AssetType.CURRENCY, Decimal("0.01"))
     win = Asset("WIN$N", "Mini Ibovespa Index", AssetType.INDICE, Decimal("1"))
     pair = TradingPair(
@@ -106,19 +86,32 @@ def make_context(data_path: str, fast: int, slow: int) -> SimulationContext:
         min_volume=Decimal("1"),
         allows_short=True,
     )
+    if strategy not in ("sma", "two-candle-limit"):
+        raise ValueError("unknown strategy: {}".format(strategy))
+    parameters = [Parameter("volume", volume)]
+    if strategy == "sma":
+        algorithm: Algorithm = SimpleMovingAverageAlgorithm(fast, slow)
+        parameters.extend((Parameter("fast_window", fast), Parameter("slow_window", slow)))
+    else:
+        algorithm = TwoCandleLimitAlgorithm()
+        parameters.extend(
+            (
+                Parameter("entry_offset", entry_offset),
+                Parameter("stop_loss_points", stop_loss_points),
+                Parameter("take_profit_points", take_profit_points),
+                Parameter("point_size", point_size),
+                Parameter("expire_after_bars", expire_after_bars),
+            )
+        )
     binding = AlgorithmBinding(
         account_id=account.id,
         broker_id=broker.id,
         pair_code=pair.pair_code,
-        algorithm=SimpleMovingAverageAlgorithm(fast, slow),
-        parameters=(
-            Parameter("fast_window", fast),
-            Parameter("slow_window", slow),
-            Parameter("volume", Decimal("1")),
-        ),
-        id="xp-win-sma",
+        algorithm=algorithm,
+        parameters=tuple(parameters),
+        id="xp-win-{}".format(strategy),
     )
-    bars = load_bars(data_path)
+    bars = load_bars(data_path, max_bars=max_bars)
     return SimulationContext(
         accounts=[
             SimulationAccount(
@@ -139,13 +132,59 @@ def make_context(data_path: str, fast: int, slow: int) -> SimulationContext:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("data", help="Path to a WIN$N parquet file")
+    parser.add_argument("--strategy", choices=("sma", "two-candle-limit"), default="sma")
+    parser.add_argument(
+        "--max-bars",
+        type=int,
+        default=1000,
+        help="Read at most N rows (default: 1000); 0 explicitly enables a full run",
+    )
     parser.add_argument("--fast", type=int, default=10)
     parser.add_argument("--slow", type=int, default=30)
+    parser.add_argument("--entry-offset", type=Decimal, default=Decimal("5"))
+    parser.add_argument("--stop-loss-points", type=Decimal, default=Decimal("10"))
+    parser.add_argument("--take-profit-points", type=Decimal, default=Decimal("10"))
+    parser.add_argument(
+        "--point-size",
+        type=Decimal,
+        default=Decimal("1"),
+        help="Price per point/pip (1 for WIN points, e.g. 0.0001 for FX pips)",
+    )
+    parser.add_argument("--expire-after-bars", type=int, default=3)
+    parser.add_argument("--volume", type=Decimal, default=Decimal("1"))
     parser.add_argument("--database", default="data/backtest_results.sqlite3")
     args = parser.parse_args()
+    if args.max_bars < 0:
+        parser.error("--max-bars cannot be negative")
+    if args.expire_after_bars <= 0:
+        parser.error("--expire-after-bars must be positive")
+    positive = (args.stop_loss_points, args.take_profit_points, args.point_size, args.volume)
+    if any(not value.is_finite() or value <= 0 for value in positive):
+        parser.error("SL/TP distances, point size and volume must be finite and positive")
+    if not args.entry_offset.is_finite() or args.entry_offset < 0:
+        parser.error("--entry-offset must be finite and nonnegative")
     if not Path(args.data).is_file():
         raise SystemExit("data file does not exist: {}".format(args.data))
-    result = SimulationEngine(make_context(args.data, args.fast, args.slow)).run()
+    context = make_context(
+        args.data,
+        args.fast,
+        args.slow,
+        max_bars=args.max_bars or None,
+        strategy=args.strategy,
+        entry_offset=args.entry_offset,
+        stop_loss_points=args.stop_loss_points,
+        take_profit_points=args.take_profit_points,
+        point_size=args.point_size,
+        expire_after_bars=args.expire_after_bars,
+        volume=args.volume,
+    )
+    print(
+        "Loaded {} bars ({})".format(
+            sum(len(bars) for bars in context.market_data.values()),
+            "unlimited" if args.max_bars == 0 else "limit {}".format(args.max_bars),
+        )
+    )
+    result = SimulationEngine(context).run()
     SimulationResultStore(args.database).save(result)
     for key, value in result.metrics.items():
         print("{}: {}".format(key, value))

@@ -51,6 +51,9 @@ class TradingAction:
     stop_loss: Optional[Decimal] = None
     take_profit: Optional[Decimal] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    limit_price: Optional[Decimal] = None
+    order_id: Optional[UUID] = None
+    expires_after_bars: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.side not in (-1, 1):
@@ -59,6 +62,40 @@ class TradingAction:
             raise ValueError("OPEN volume must be positive")
         if self.action_type == ActionType.CLOSE and self.volume < 0:
             raise ValueError("CLOSE volume cannot be negative")
+        for name in ("limit_price", "stop_loss", "take_profit"):
+            value = getattr(self, name)
+            if value is not None and (not value.is_finite() or value <= 0):
+                raise ValueError("{} must be finite and positive".format(name))
+        if self.expires_after_bars is not None:
+            if (
+                not isinstance(self.expires_after_bars, int)
+                or isinstance(self.expires_after_bars, bool)
+                or self.expires_after_bars <= 0
+            ):
+                raise ValueError("expires_after_bars must be a positive integer")
+            if self.limit_price is None:
+                raise ValueError("expiry requires a limit_price")
+        if self.action_type == ActionType.CANCEL and self.order_id is None:
+            raise ValueError("CANCEL requires an order_id")
+
+
+@dataclass(frozen=True)
+class PendingOrderSnapshot:
+    """A resting limit order, isolated from the engine's mutable state."""
+
+    id: UUID
+    account_id: UUID
+    broker_id: UUID
+    pair_code: str
+    algorithm_id: str
+    side: int
+    volume: Decimal
+    limit_price: Decimal
+    stop_loss: Optional[Decimal]
+    take_profit: Optional[Decimal]
+    created_at: datetime
+    bars_waited: int
+    expires_after_bars: Optional[int]
 
 
 @dataclass(frozen=True)
@@ -104,6 +141,7 @@ class AlgorithmState:
     balance: BalanceSnapshot
     positions: Tuple[PositionSnapshot, ...]
     parameters: Mapping[str, Any]
+    pending_orders: Tuple[PendingOrderSnapshot, ...] = ()
 
 
 class Algorithm:
@@ -217,4 +255,4 @@ class SimulationResult:
     stopped_early: bool = False
     context_snapshot: Mapping[str, Any] = field(default_factory=dict)
     id: UUID = field(default_factory=uuid4)
-
+    order_history: Tuple[Mapping[str, Any], ...] = ()

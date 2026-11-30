@@ -5,6 +5,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Iterable, List
 
+import pytest
+
 from backtest import (
     Algorithm,
     AlgorithmBinding,
@@ -17,6 +19,7 @@ from backtest import (
     SimulationResultStore,
     TradingAction,
     TradingActionType,
+    TwoCandleLimitAlgorithm,
 )
 from backtest.models.financial_entities import (
     Account,
@@ -239,9 +242,7 @@ def test_netting_opposite_action_can_release_fully_reserved_margin() -> None:
         PositionMode.NETTING,
     )
     binding = context.bindings[0]
-    context.bindings = [
-        replace(binding, algorithm=FlattenAlgorithm(), id="flatten")
-    ]
+    context.bindings = [replace(binding, algorithm=FlattenAlgorithm(), id="flatten")]
 
     result = SimulationEngine(context).run()
     assert result.metrics["trades"] == 1
@@ -301,11 +302,286 @@ def test_overnight_fees_are_charged_once_per_period_change() -> None:
     bars[2] = replace(bars[2], timestamp=bars[2].timestamp + timedelta(days=1))
     key = next(iter(context.market_data))
     context.market_data = {key: bars}
-    context.bindings = [
-        replace(context.bindings[0], algorithm=OpenOnly(), id="open-only")
-    ]
+    context.bindings = [replace(context.bindings[0], algorithm=OpenOnly(), id="open-only")]
 
     result = SimulationEngine(context).run()
     assert Decimal(result.trades[0]["entry_price"]) == Decimal("100")
     assert result.payoff == Decimal("-2.50")
 
+
+def two_candle_context(rows, **settings) -> SimulationContext:
+    context = make_context()
+    bars = [
+        replace(
+            base,
+            open=Decimal(str(row[0])),
+            high=Decimal(str(row[1])),
+            low=Decimal(str(row[2])),
+            close=Decimal(str(row[3])),
+        )
+        for base, row in zip(make_bars(["100"] * len(rows)), rows)
+    ]
+    key = next(iter(context.market_data))
+    context.market_data = {key: bars}
+    context.bindings = [
+        replace(
+            context.bindings[0],
+            algorithm=TwoCandleLimitAlgorithm(),
+            parameters=tuple(Parameter(name, value) for name, value in settings.items()),
+        )
+    ]
+    return context
+
+
+@pytest.mark.parametrize(
+    "rows, side, entry, stop, target",
+    [
+        ([(100, 103, 99, 102), (102, 105, 98, 104), (112, 113, 98, 110)], 1, "99", "89", "109"),
+        ([(104, 105, 101, 102), (102, 108, 99, 100), (90, 106, 89, 95)], -1, "105", "115", "95"),
+    ],
+)
+def test_two_candle_limit_signals_fill_next_bar_and_exit_at_target(
+    rows, side, entry, stop, target
+) -> None:
+    context = two_candle_context(rows)
+    result = SimulationEngine(context).run()
+    submitted, filled = result.order_history[:2]
+    assert submitted["status"] == "PENDING"
+    assert submitted["side"] == side
+    assert Decimal(submitted["limit_price"]) == Decimal(entry)
+    assert Decimal(submitted["stop_loss"]) == Decimal(stop)
+    assert Decimal(submitted["take_profit"]) == Decimal(target)
+    assert submitted["timestamp"] < filled["timestamp"]
+    assert filled["bars_waited"] == 1
+    assert filled["status"] == "FILLED"
+    assert result.trades[0]["reason"] == "take_profit"
+    assert Decimal(result.trades[0]["exit_price"]) == Decimal(target)
+    assert result.payoff == Decimal("1.485")
+
+
+def test_limit_expiry_ignores_later_touches_and_counts_subsequent_candles() -> None:
+    context = two_candle_context(
+        [
+            (100, 103, 99, 102),
+            (102, 105, 98, 104),
+            (104, 106, 100, 104),
+            (104, 106, 100, 104),
+            (100, 105, 98, 100),
+        ],
+        expire_after_bars=2,
+    )
+    result = SimulationEngine(context).run()
+    assert not result.trades
+    assert [event["status"] for event in result.order_history] == ["PENDING", "CANCELLED"]
+    expired = result.order_history[-1]
+    assert expired["reason"] == "expired"
+    assert expired["bars_waited"] == 2
+    bars = next(iter(context.market_data.values()))
+    assert expired["timestamp"] == bars[3].timestamp.isoformat()
+
+
+def test_limit_can_fill_on_its_last_eligible_candle() -> None:
+    context = two_candle_context(
+        [(100, 103, 99, 102), (102, 105, 98, 104), (104, 106, 100, 104), (112, 113, 98, 110)],
+        expire_after_bars=2,
+    )
+    result = SimulationEngine(context).run()
+    filled = next(event for event in result.order_history if event["status"] == "FILLED")
+    assert filled["bars_waited"] == 2
+    assert result.trades[0]["reason"] == "take_profit"
+
+
+@pytest.mark.parametrize("side, limit, next_price", [(1, "95", "90"), (-1, "105", "110")])
+def test_limit_gap_gets_open_price_improvement(side, limit, next_price) -> None:
+    class LimitOnce(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(
+                        TradingActionType.OPEN,
+                        Decimal("1"),
+                        side,
+                        limit_price=Decimal(limit),
+                    ),
+                )
+            return ()
+
+    context = make_context()
+    context.market_data = {next(iter(context.market_data)): make_bars(["100", next_price])}
+    context.bindings = [replace(context.bindings[0], algorithm=LimitOnce())]
+    result = SimulationEngine(context).run()
+    assert Decimal(result.trades[0]["entry_price"]) == Decimal(next_price)
+    assert result.order_history[1]["status"] == "FILLED"
+    assert result.order_history[1]["bars_waited"] == 1
+
+
+@pytest.mark.parametrize(
+    "last_row, expected_reason, exit_price",
+    [
+        ((104, 115, 88, 110), "stop_loss", "89"),
+        ((104, 115, 98, 100), "end_of_run", "100"),
+    ],
+)
+def test_limit_fill_bar_does_not_invent_favorable_intrabar_path(
+    last_row, expected_reason, exit_price
+) -> None:
+    context = two_candle_context([(100, 103, 99, 102), (102, 105, 98, 104), last_row])
+    result = SimulationEngine(context).run()
+    assert result.trades[0]["reason"] == expected_reason
+    assert Decimal(result.trades[0]["exit_price"]) == Decimal(exit_price)
+
+
+def test_explicit_cancellation_and_fee_are_persisted(tmp_path) -> None:
+    class CancelNext(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(TradingActionType.OPEN, Decimal("1"), limit_price=Decimal("90")),
+                )
+            if state.pending_orders:
+                return (
+                    TradingAction(TradingActionType.CANCEL, order_id=state.pending_orders[0].id),
+                )
+            return ()
+
+    context = make_context()
+    context.market_data = {next(iter(context.market_data)): make_bars(["100", "100", "80"])}
+    context.bindings = [replace(context.bindings[0], algorithm=CancelNext())]
+    context.trading_rules = [
+        replace(
+            context.trading_rules[0],
+            brokerage_fee=Fee(FeeType.FLAT_PER_TRADE, FeeTiming.ON_CANCEL, Decimal("2")),
+        )
+    ]
+    result = SimulationEngine(context).run()
+    assert not result.trades
+    assert result.payoff == Decimal("-2")
+    assert result.order_history[-1]["reason"] == "requested"
+    store = SimulationResultStore(tmp_path / "limits.sqlite3")
+    store.save(result)
+    restored = store.get(result.id)
+    assert restored is not None
+    assert restored["order_history"][-1]["status"] == "CANCELLED"
+    assert Decimal(restored["balance_history"][-1]["cash"]) == Decimal("998")
+
+
+def test_point_size_scales_entry_and_protection_distances() -> None:
+    context = two_candle_context(
+        [(100, 103, 99, 102), (102, 105, 98, 104)],
+        point_size=Decimal("0.1"),
+        entry_offset=Decimal("5"),
+        stop_loss_points=Decimal("10"),
+        take_profit_points=Decimal("20"),
+    )
+    result = SimulationEngine(context).run()
+    submitted = result.order_history[0]
+    assert Decimal(submitted["limit_price"]) == Decimal("103.5")
+    assert Decimal(submitted["stop_loss"]) == Decimal("102.5")
+    assert Decimal(submitted["take_profit"]) == Decimal("105.5")
+    assert result.order_history[-1]["reason"] == "end_of_run"
+    assert not result.trades
+
+
+@pytest.mark.parametrize("initial_balance", ["154", "1000"])
+def test_pending_fill_checks_margin_and_does_not_double_charge_creation_fees(
+    initial_balance,
+) -> None:
+    class LimitOnce(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(TradingActionType.OPEN, Decimal("1"), limit_price=Decimal("100")),
+                )
+            return ()
+
+    context = make_context()
+    context.market_data = {next(iter(context.market_data)): make_bars(["100", "100", "110"])}
+    context.bindings = [replace(context.bindings[0], algorithm=LimitOnce())]
+    context.accounts = [replace(context.accounts[0], initial_balance=Decimal(initial_balance))]
+    context.trading_rules = [
+        replace(
+            context.trading_rules[0],
+            custody_fee=Fee(FeeType.FLAT_PER_TRADE, FeeTiming.ON_CREATE, Decimal("2")),
+            leverage_fee=Fee(FeeType.FLAT_PER_TRADE, FeeTiming.ON_FILL, Decimal("3")),
+        )
+    ]
+    result = SimulationEngine(context).run()
+    if initial_balance == "154":
+        assert result.order_history[-1]["status"] == "REJECTED"
+        assert result.order_history[-1]["reason"] == "insufficient_margin"
+        assert result.payoff == Decimal("-2")
+        assert not result.trades
+    else:
+        assert result.order_history[-1]["status"] == "FILLED"
+        assert result.payoff == Decimal("-3.5")
+        assert Decimal(result.trades[0]["net_pnl"]) == result.payoff
+
+
+def test_other_market_candles_do_not_age_pending_orders() -> None:
+    context = two_candle_context(
+        [(100, 103, 99, 102), (102, 105, 98, 104), (104, 106, 100, 104), (104, 106, 100, 104)],
+        expire_after_bars=2,
+    )
+    binding = context.bindings[0]
+    other_pair = replace(context.trading_pairs[0], pair_code="OTHERBRL")
+    context.trading_pairs.append(other_pair)
+    context.trading_rules.append(replace(context.trading_rules[0], pair_code=other_pair.pair_code))
+    original_bars = next(iter(context.market_data.values()))
+    other_bars = [
+        replace(
+            original_bars[0],
+            symbol=other_pair.pair_code,
+            timestamp=original_bars[0].timestamp + timedelta(seconds=30 * index),
+        )
+        for index in range(8)
+    ]
+    context.market_data = dict(context.market_data)
+    context.market_data[(binding.broker_id, other_pair.pair_code)] = other_bars
+    context.bindings.append(
+        replace(binding, pair_code=other_pair.pair_code, algorithm=Algorithm(), id="observer")
+    )
+    result = SimulationEngine(context).run()
+    expired = result.order_history[-1]
+    assert expired["reason"] == "expired"
+    assert expired["bars_waited"] == 2
+    assert expired["timestamp"] == original_bars[3].timestamp.isoformat()
+
+
+def test_mixed_candles_and_dojis_do_not_place_orders() -> None:
+    result = SimulationEngine(
+        two_candle_context(
+            [(100, 103, 99, 102), (102, 103, 100, 101), (101, 103, 100, 102), (102, 103, 101, 102)]
+        )
+    ).run()
+    assert not result.order_history
+    assert not result.trades
+
+
+def test_limit_netting_close_allocates_its_prepaid_fees_to_the_closed_trade() -> None:
+    class OpenAndOffset(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(TradingActionType.OPEN, Decimal("1")),
+                    TradingAction(
+                        TradingActionType.OPEN,
+                        Decimal("1"),
+                        -1,
+                        limit_price=Decimal("105"),
+                    ),
+                )
+            return ()
+
+    context = make_context()
+    context.bindings = [replace(context.bindings[0], algorithm=OpenAndOffset())]
+    context.trading_rules = [
+        replace(
+            context.trading_rules[0],
+            custody_fee=Fee(FeeType.FLAT_PER_TRADE, FeeTiming.ON_CREATE, Decimal("2")),
+        )
+    ]
+    result = SimulationEngine(context).run()
+    assert len(result.trades) == 1
+    assert result.payoff == Decimal("-3.5")
+    assert Decimal(result.trades[0]["net_pnl"]) == result.payoff
+    assert result.order_history[-1]["status"] == "FILLED"

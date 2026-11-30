@@ -141,6 +141,7 @@ class SimulationResultStore:
             "metrics": dict(result.metrics),
             "balance_history": list(result.balance_history),
             "trades": list(result.trades),
+            "order_history": list(result.order_history),
             "completed_at": result.completed_at.isoformat(),
             "stopped_early": result.stopped_early,
         }

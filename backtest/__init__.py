@@ -66,6 +66,7 @@ from backtest.models.simulation import (
     AlgorithmState,
     BalanceSnapshot,
     Parameter,
+    PendingOrderSnapshot,
     PositionMode,
     PositionSnapshot,
     SimulationAccount,
@@ -76,6 +77,7 @@ from backtest.models.simulation import (
 )
 from backtest.repositories.simulation_results import SimulationResultStore
 from backtest.strategies.simulation_sma import SimpleMovingAverageAlgorithm
+from backtest.strategies.two_candle_limit import TwoCandleLimitAlgorithm
 
 # Repository layer
 from backtest.repositories.context import BacktestContext
@@ -112,6 +114,7 @@ __all__ = [
     "AlgorithmState",
     "BalanceSnapshot",
     "Parameter",
+    "PendingOrderSnapshot",
     "PositionMode",
     "PositionSnapshot",
     "SimulationAccount",
@@ -121,6 +124,7 @@ __all__ = [
     "TradingAction",
     "TradingActionType",
     "SimpleMovingAverageAlgorithm",
+    "TwoCandleLimitAlgorithm",
     # Repository & Configuration
     "BacktestContext",
     "setup_example_configuration",

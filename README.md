@@ -125,6 +125,8 @@ The engine supports:
 - parallel populations with `SimulationOptimizer` and temporal `k`-folds
 - SQLite storage with reproducible account, broker, algorithm, and parameter
   setup metadata
+- pending limit orders, configurable SL/TP, explicit cancellation, and expiry
+  after a specified number of subsequent candles, with a persisted order audit
 
 ### WIN$N parquet quick start
 
@@ -138,8 +140,15 @@ python scripts/download_parquet.py "https://provider.example/WIN.parquet" \
   --output 'data/raw/WIN$N.parquet'
 
 python examples/win_sma_simulation.py 'data/raw/WIN$N.parquet' \
-  --fast 10 --slow 30
+  --fast 10 --slow 30 --max-bars 1000
 ```
+
+The command defaults to **1,000 bars**, stopping Parquet batch decoding before
+building the full dataset in memory. `--max-bars 100` makes an even smaller
+test. The file must have strictly increasing timestamps: the sample is the
+first N physical rows, not a random sample or a full-file sort. Decoding can
+still require reading compressed Parquet pages. Downloading a file still
+transfers the full file; the limit bounds loading and simulation.
 
 The example configures XP, `WIN$NBRL`, a `0.2` price multiplier, `R$155.00`
 margin per contract, an `R$0.50` close fee, and 1% withholding on profitable
@@ -149,6 +158,54 @@ For simultaneous optimization, create one `SimulationRun` per parameter set
 and pass the population to `SimulationOptimizer.run_population`. Each
 `AlgorithmBinding` owns an algorithm instance: construct a fresh instance when
 the same algorithm logic is used on another pair or with another setup.
+
+### Two-candle limit-order smoke test
+
+```bash
+python examples/win_sma_simulation.py 'data/raw/WIN$N.parquet' \
+  --strategy two-candle-limit --max-bars 1000 \
+  --entry-offset 5 --stop-loss-points 10 --take-profit-points 15 \
+  --point-size 1 --expire-after-bars 3 --volume 1
+```
+
+At each candle close, the latest two completed candles (including the one just
+closed) determine the signal: two `close > open` candles place a buy limit
+`entry_offset` below the latest close; two `close < open` candles place a sell
+limit above it. Mixed candles and dojis do nothing. SL is below and TP above
+the buy entry; sell levels are reversed. All distances are multiplied by
+`point_size` (1 for WIN points, e.g. 0.0001 for FX pips).
+
+The strategy allows one pending order or position per binding/pair. Limits
+cannot fill on their submission candle. They may fill during the next N
+candles of that market and expire after the Nth if unfilled. Margin is checked
+on fill, not reserved on submission; unaffordable fills are explicitly recorded
+as rejected. `TradingAction(CANCEL, order_id=...)` can cancel a binding's own
+pending order. Order submission, fill, rejection, expiry and cancellation
+events are stored in the result's `order_history` and in SQLite.
+
+OHLC simulation is conservative, not tick-accurate: opening gaps receive price
+improvement on limits and opening-price execution on stops. When both SL and
+TP are touched with unknown order, SL wins. On an intrabar limit fill, a TP is
+only credited if the close proves it occurred after the entry; a limit filled
+at the open can use the full candle range. Remaining limits are cancelled and
+positions liquidated at the end of the sample.
+
+### Full history in Colab
+
+Open [the Colab notebook](examples/win_limit_orders_colab.ipynb)
+([open in Colab](https://colab.research.google.com/github/fabiomsoares/backtest-py/blob/development-refactor/examples/win_limit_orders_colab.ipynb)).
+**Commit and push this branch first.** Setup freshly clones the latest
+`development-refactor` branch from GitHub and prints the exact commit. It never
+uses your local unpushed files. Upload parquet, mount Drive, or configure a
+licensed provider URL; no data source is invented or bundled.
+
+Run the bounded smoke-test cell first. Only set `RUN_FULL = True` in the final
+Colab cell when ready; it explicitly uses `--max-bars 0` (unlimited).
+Full history still retains bars/results in memory and may require a high-RAM
+runtime. The sample assumes one-minute bars and Sharpe annualization of 252
+sessions of 420 observations; change this for your actual trading session.
+Download the SQLite database or save it on Drive before the runtime resets.
+No full historical backtest is part of the local test workflow.
 
 ## Usage Examples
 
