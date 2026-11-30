@@ -41,6 +41,21 @@ from backtest.models.spot_order import SpotOrder
 from backtest.models.transaction import Transaction, TransactionType
 from backtest.models.balance import Balance
 from backtest.models.decision_action import DecisionAction, ActionType
+from backtest.models.simulation import (
+    ActionType as TradingActionType,
+    Algorithm,
+    AlgorithmBinding,
+    AlgorithmState,
+    BalanceSnapshot,
+    Parameter,
+    PositionMode,
+    PositionSnapshot,
+    SimulationAccount,
+    SimulationContext,
+    SimulationResult,
+    SimulationRun,
+    TradingAction,
+)
 
 __all__ = [
     # Financial entities
@@ -79,4 +94,17 @@ __all__ = [
     # Decision actions
     "DecisionAction",
     "ActionType",
+    "TradingActionType",
+    "Algorithm",
+    "AlgorithmBinding",
+    "AlgorithmState",
+    "BalanceSnapshot",
+    "Parameter",
+    "PositionMode",
+    "PositionSnapshot",
+    "SimulationAccount",
+    "SimulationContext",
+    "SimulationResult",
+    "SimulationRun",
+    "TradingAction",
 ]

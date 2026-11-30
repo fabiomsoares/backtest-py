@@ -23,6 +23,7 @@ from backtest.repositories.context import (
     get_global_context,
     reset_global_context,
 )
+from backtest.repositories.simulation_results import SimulationResultStore
 
 __all__ = [
     # Base
@@ -48,4 +49,5 @@ __all__ = [
     "BacktestContext",
     "get_global_context",
     "reset_global_context",
+    "SimulationResultStore",
 ]

@@ -41,6 +41,8 @@ __author__ = "Fabio Soares"
 
 # Core engine
 from backtest.core.engine import BacktestEngine
+from backtest.core.simulation_engine import SimulationEngine
+from backtest.core.optimization import SimulationOptimizer, split_context
 
 # Strategy base
 from backtest.strategies.base import BaseStrategy
@@ -57,6 +59,23 @@ from backtest.models.financial_entities import (
 from backtest.models.market_data import BarData, TimeFrame
 from backtest.models.trading_rules import TradingRules, FeeType, Fee
 from backtest.models.backtest_run import BacktestRun, AccountBalance, AccountTransaction
+from backtest.models.simulation import (
+    ActionType as TradingActionType,
+    Algorithm,
+    AlgorithmBinding,
+    AlgorithmState,
+    BalanceSnapshot,
+    Parameter,
+    PositionMode,
+    PositionSnapshot,
+    SimulationAccount,
+    SimulationContext,
+    SimulationResult,
+    SimulationRun,
+    TradingAction,
+)
+from backtest.repositories.simulation_results import SimulationResultStore
+from backtest.strategies.simulation_sma import SimpleMovingAverageAlgorithm
 
 # Repository layer
 from backtest.repositories.context import BacktestContext
@@ -67,6 +86,9 @@ from backtest.repositories.setup_helpers import (
 __all__ = [
     # Core
     "BacktestEngine",
+    "SimulationEngine",
+    "SimulationOptimizer",
+    "split_context",
     "BaseStrategy",
     # Models
     "TradingOrder",
@@ -85,9 +107,24 @@ __all__ = [
     "BacktestRun",
     "AccountBalance",
     "AccountTransaction",
+    "Algorithm",
+    "AlgorithmBinding",
+    "AlgorithmState",
+    "BalanceSnapshot",
+    "Parameter",
+    "PositionMode",
+    "PositionSnapshot",
+    "SimulationAccount",
+    "SimulationContext",
+    "SimulationResult",
+    "SimulationRun",
+    "TradingAction",
+    "TradingActionType",
+    "SimpleMovingAverageAlgorithm",
     # Repository & Configuration
     "BacktestContext",
     "setup_example_configuration",
+    "SimulationResultStore",
     # Version
     "__version__",
 ]

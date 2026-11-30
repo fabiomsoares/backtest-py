@@ -106,6 +106,50 @@ backtest-py/
 └── scripts/                  # Utility scripts
 ```
 
+## Multi-Algorithm Simulation Engine
+
+`SimulationEngine` is the causal engine for multiple broker accounts, trading
+pairs, and algorithm bindings. Algorithms receive only the current bar and bars
+already processed by the engine, so a strategy cannot accidentally read future
+rows. A `SimulationContext` is the immutable baseline; a `SimulationRun` selects
+one algorithm setup for that baseline.
+
+The engine supports:
+
+- `NETTING` (one signed position per account/broker/pair) and `HEDGING`
+- flat-margin or multiplier leverage, broker fees, close fees, and profitable
+  close withholding
+- multi-account and multi-pair bar merging
+- mark-to-market balance history, realized trades, drawdown, Sharpe ratio,
+  recovery factor, R-squared, win rate, and custom metrics
+- parallel populations with `SimulationOptimizer` and temporal `k`-folds
+- SQLite storage with reproducible account, broker, algorithm, and parameter
+  setup metadata
+
+### WIN$N parquet quick start
+
+The parquet columns must be `open`, `high`, `low`, and `close`, plus optional
+`volume`; use a DatetimeIndex or a `datetime`/`timestamp` column. Obtain a
+licensed file from your provider, then run:
+
+```bash
+# Or copy/download a provider parquet directly into this location.
+python scripts/download_parquet.py "https://provider.example/WIN.parquet" \
+  --output 'data/raw/WIN$N.parquet'
+
+python examples/win_sma_simulation.py 'data/raw/WIN$N.parquet' \
+  --fast 10 --slow 30
+```
+
+The example configures XP, `WIN$NBRL`, a `0.2` price multiplier, `R$155.00`
+margin per contract, an `R$0.50` close fee, and 1% withholding on profitable
+closes. Results are saved in `data/backtest_results.sqlite3`.
+
+For simultaneous optimization, create one `SimulationRun` per parameter set
+and pass the population to `SimulationOptimizer.run_population`. Each
+`AlgorithmBinding` owns an algorithm instance: construct a fresh instance when
+the same algorithm logic is used on another pair or with another setup.
+
 ## Usage Examples
 
 ### Creating a Custom Strategy
