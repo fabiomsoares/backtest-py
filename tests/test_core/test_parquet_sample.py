@@ -99,3 +99,5 @@ def test_win_cli_defaults_to_1000_bars_and_saves_limit_settings(tmp_path):
     settings = result["run"]["bindings"][0]["parameters"]
     assert settings["expire_after_bars"] == 2
     assert Decimal(settings["take_profit_points"]) == Decimal("20")
+    assert database.with_suffix(".html").is_file()
+    assert "position_history" in result

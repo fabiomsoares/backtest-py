@@ -222,6 +222,51 @@ def test_result_store_round_trips_setup(tmp_path) -> None:
     assert restored["context"]["accounts"][0]["position_mode"] == "NETTING"
     assert restored["context"]["trading_rules"][0]["broker_id"]
     assert restored["context"]["market_data"][0]["sha256"]
+    assert restored["position_history"] == list(result.position_history)
+
+
+def test_position_history_tracks_entry_marks_modification_partial_and_final_close() -> None:
+    class Lifecycle(Algorithm):
+        def on_bar(self, state):
+            step = len(state.history)
+            if step == 1:
+                return (TradingAction(TradingActionType.OPEN, Decimal("2")),)
+            position = state.positions[0]
+            if step == 2:
+                return (
+                    TradingAction(
+                        TradingActionType.MODIFY,
+                        position_id=position.id,
+                        stop_loss=Decimal("90"),
+                        take_profit=Decimal("150"),
+                    ),
+                    TradingAction(TradingActionType.CLOSE, Decimal("1"), position_id=position.id),
+                )
+            return ()
+
+    context = make_context()
+    context.bindings = [replace(context.bindings[0], algorithm=Lifecycle())]
+    engine = SimulationEngine(context)
+    result = engine.run()
+    history = result.position_history
+    assert [row["status"] for row in history] == [
+        "OPEN",
+        "MARK_TO_MARKET",
+        "MODIFIED",
+        "PARTIALLY_CLOSED",
+        "MARK_TO_MARKET",
+        "MARK_TO_MARKET",
+        "CLOSED",
+    ]
+    assert len({row["position_id"] for row in history}) == 1
+    assert Decimal(history[2]["stop_loss"]) == Decimal("90")
+    assert Decimal(history[3]["remaining_volume"]) == Decimal("1")
+    assert Decimal(history[4]["signed_volume"]) == Decimal("1")
+    assert Decimal(history[5]["unrealized_pnl"]) == Decimal("2")
+    assert history[-1]["reason"] == "end_of_run"
+    assert all(trade["opened_at"] == history[0]["timestamp"] for trade in result.trades)
+    second_result = engine.run()
+    assert len(second_result.position_history) == len(history)
 
 
 def test_netting_opposite_action_can_release_fully_reserved_margin() -> None:

@@ -81,6 +81,7 @@ class SimulationEngine:
         self._last_market_bar: Dict[Tuple[UUID, str], BarData] = {}
         self._pending_orders: List[_PendingOrder] = []
         self._order_history: List[Dict[str, Any]] = []
+        self._position_history: List[Dict[str, Any]] = []
 
     def run(self, simulation_run: Optional[SimulationRun] = None) -> SimulationResult:
         """Execute a complete run and return its metrics and audit records."""
@@ -189,6 +190,7 @@ class SimulationEngine:
         self._last_market_bar = {}
         self._pending_orders = []
         self._order_history = []
+        self._position_history = []
 
     def _initialize_algorithms(self) -> None:
         for binding in self._active_bindings:
@@ -268,7 +270,7 @@ class SimulationEngine:
         elif action.action_type == ActionType.CLOSE:
             self._close_position(binding, action, bar.close, timestamp)
         elif action.action_type == ActionType.MODIFY:
-            self._modify_position(binding, action)
+            self._modify_position(binding, action, bar)
         elif action.action_type == ActionType.CANCEL:
             order = next(
                 (
@@ -503,6 +505,7 @@ class SimulationEngine:
                 opened_at=timestamp,
             )
             account_state.positions.append(position)
+            self._record_position(position, timestamp, price, "OPEN")
             return position
 
         before = existing.signed_volume
@@ -533,6 +536,7 @@ class SimulationEngine:
                     opened_at=timestamp,
                 )
                 account_state.positions.append(position)
+                self._record_position(position, timestamp, price, "OPEN")
                 return position
             return existing if after != 0 else None
         else:
@@ -546,6 +550,7 @@ class SimulationEngine:
                 existing.stop_loss = action.stop_loss
             if action.take_profit is not None:
                 existing.take_profit = action.take_profit
+            self._record_position(existing, timestamp, price, "INCREASED")
         return existing
 
     def _close_position(
@@ -579,7 +584,9 @@ class SimulationEngine:
         if action.volume > 0 and remaining > 0:
             raise ValueError("close rejected: requested volume exceeds open position volume")
 
-    def _modify_position(self, binding: AlgorithmBinding, action: TradingAction) -> None:
+    def _modify_position(
+        self, binding: AlgorithmBinding, action: TradingAction, bar: BarData
+    ) -> None:
         account_state = self._require_account(binding.account_id)
         position = next(
             (
@@ -596,6 +603,7 @@ class SimulationEngine:
             raise ValueError("modify rejected: position not found")
         position.stop_loss = action.stop_loss
         position.take_profit = action.take_profit
+        self._record_position(position, bar.timestamp, bar.close, "MODIFIED")
 
     def _process_exits(self, bar: BarData, broker_id: UUID, pair_code: str) -> None:
         for account_state in self._accounts.values():
@@ -730,6 +738,7 @@ class SimulationEngine:
                 "pair_code": position.pair_code,
                 "algorithm_id": position.algorithm_id,
                 "position_id": str(position.id),
+                "opened_at": position.opened_at.isoformat() if position.opened_at else None,
                 "volume": str(volume),
                 "side": int(direction),
                 "entry_price": str(position.entry_price),
@@ -744,6 +753,17 @@ class SimulationEngine:
             }
         )
 
+        self._record_position(
+            position,
+            timestamp,
+            close_price,
+            "CLOSED" if volume >= total_volume else "PARTIALLY_CLOSED",
+            closed_volume=str(volume),
+            remaining_volume=str(total_volume - volume),
+            gross_pnl=str(gross_pnl),
+            net_pnl=str(net_pnl),
+            reason=reason,
+        )
         if volume >= total_volume:
             account_state.positions.remove(position)
         else:
@@ -808,6 +828,41 @@ class SimulationEngine:
                     "equity": str(snapshot.equity),
                 }
             )
+            for position in self._accounts[account_id].positions:
+                self._record_position(
+                    position, timestamp, self._last_price(position), "MARK_TO_MARKET"
+                )
+
+    def _record_position(
+        self,
+        position: _Position,
+        timestamp: datetime,
+        price: Decimal,
+        status: str,
+        **details: Any,
+    ) -> None:
+        snapshot = self._position_snapshot(position, price)
+        self._position_history.append(
+            {
+                "timestamp": timestamp.isoformat(),
+                "opened_at": position.opened_at.isoformat() if position.opened_at else None,
+                "position_id": str(position.id),
+                "account_id": str(position.account_id),
+                "broker_id": str(position.broker_id),
+                "pair_code": position.pair_code,
+                "algorithm_id": position.algorithm_id,
+                "status": status,
+                "signed_volume": str(position.signed_volume),
+                "entry_price": str(position.entry_price),
+                "current_price": str(price),
+                "unrealized_pnl": str(snapshot.unrealized_pnl),
+                "stop_loss": str(position.stop_loss) if position.stop_loss is not None else None,
+                "take_profit": (
+                    str(position.take_profit) if position.take_profit is not None else None
+                ),
+                **details,
+            }
+        )
 
     def _balance_snapshot(self, account_id: UUID) -> BalanceSnapshot:
         account_state = self._require_account(account_id)
@@ -938,6 +993,7 @@ class SimulationEngine:
             stopped_early=self._stopped_early,
             context_snapshot=self._context_snapshot(),
             order_history=tuple(self._order_history),
+            position_history=tuple(self._position_history),
         )
 
     def _context_snapshot(self) -> Dict[str, Any]:

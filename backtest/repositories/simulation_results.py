@@ -19,8 +19,7 @@ class SimulationResultStore:
 
     def _initialize(self) -> None:
         with sqlite3.connect(str(self.path)) as connection:
-            connection.execute(
-                """
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS simulation_results (
                     id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL,
@@ -36,14 +35,11 @@ class SimulationResultStore:
                     completed_at TEXT NOT NULL,
                     stopped_early INTEGER NOT NULL
                 )
-                """
-            )
-            connection.execute(
-                """
+                """)
+            connection.execute("""
                 CREATE INDEX IF NOT EXISTS simulation_results_context_generation
                 ON simulation_results(context_id, generation, population)
-                """
-            )
+                """)
 
     def save(self, result: SimulationResult) -> SimulationResult:
         """Persist a result and its reproducible parameter setup."""
@@ -51,7 +47,7 @@ class SimulationResultStore:
             "run": self._run_payload(result.run),
             "context": dict(result.context_snapshot),
         }
-        payload = self._result_payload(result)
+        payload = self.serialize_result(result)
         with sqlite3.connect(str(self.path)) as connection:
             connection.execute(
                 """
@@ -92,10 +88,7 @@ class SimulationResultStore:
         self, context_id: UUID, generation: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         """Retrieve all results for a context, newest first."""
-        query = (
-            "SELECT result_json FROM simulation_results "
-            "WHERE context_id = ?"
-        )
+        query = "SELECT result_json FROM simulation_results " "WHERE context_id = ?"
         parameters: List[Any] = [str(context_id)]
         if generation is not None:
             query += " AND generation = ?"
@@ -132,7 +125,8 @@ class SimulationResultStore:
         }
 
     @classmethod
-    def _result_payload(cls, result: SimulationResult) -> Dict[str, Any]:
+    def serialize_result(cls, result: SimulationResult) -> Dict[str, Any]:
+        """Return the common JSON-ready shape used by storage and reports."""
         return {
             "id": str(result.id),
             "run": cls._run_payload(result.run),
@@ -142,7 +136,7 @@ class SimulationResultStore:
             "balance_history": list(result.balance_history),
             "trades": list(result.trades),
             "order_history": list(result.order_history),
+            "position_history": list(result.position_history),
             "completed_at": result.completed_at.isoformat(),
             "stopped_early": result.stopped_early,
         }
-

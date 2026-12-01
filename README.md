@@ -207,6 +207,50 @@ sessions of 420 observations; change this for your actual trading session.
 Download the SQLite database or save it on Drive before the runtime resets.
 No full historical backtest is part of the local test workflow.
 
+### Browse results without a SQLite extension
+
+Every WIN simulation also writes a **standalone HTML report**, by default
+next to the database: `data/backtest_results.html`. Open it directly in a
+browser, or serve it with Live Server. It needs no external libraries, CDN,
+extension, or database connection.
+
+The report includes all metrics, equity/cash curves per account, every closed
+trade (including partial closes), position lifecycle and mark-to-market
+history, limit-order events, balance history, and the algorithm/broker setup.
+Tables have search across all saved rows, sortable columns, and pagination;
+pagination does not truncate the saved data. You can also download the full
+embedded JSON from the report.
+
+Set a custom report path when running:
+
+```bash
+python examples/win_sma_simulation.py 'data/raw/WIN.parquet' \
+  --strategy two-candle-limit --max-bars 500 \
+  --html data/reports/win-smoke.html
+```
+
+Export an existing SQLite run **without rerunning the simulation**, from the
+repository root:
+
+```bash
+python -m scripts.export_simulation_report data/backtest_results.sqlite3
+
+# Select an older result (otherwise the latest completed result is exported).
+python -m scripts.export_simulation_report data/backtest_results.sqlite3 \
+  --result-id '<result-uuid>' --output data/reports/selected-run.html
+```
+
+Export opens the database read-only. Older runs still show every stored
+trade, order event and balance, but entry timestamps and position snapshots
+that were not recorded cannot be recovered; the report explicitly identifies
+missing history. New runs record entry times, opens, increases, modifications,
+partial/final closes and per-bar mark-to-market snapshots. These extra
+snapshots increase storage and memory usage for full-history runs.
+
+The Colab notebook also generates the HTML. Download it before resetting the
+runtime (`files.download(str(HTML_REPORT))` after importing
+`files` from `google.colab`), then browse it locally.
+
 ## Usage Examples
 
 ### Creating a Custom Strategy

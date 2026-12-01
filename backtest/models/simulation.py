@@ -256,3 +256,4 @@ class SimulationResult:
     context_snapshot: Mapping[str, Any] = field(default_factory=dict)
     id: UUID = field(default_factory=uuid4)
     order_history: Tuple[Mapping[str, Any], ...] = ()
+    position_history: Tuple[Mapping[str, Any], ...] = ()

@@ -35,6 +35,7 @@ from backtest.models.trading_rules import (
     FeeType,
     LeverageType,
 )
+from backtest.visualization.reports import generate_simulation_html_report
 
 
 def load_bars(path: str, max_bars: Optional[int] = 1000) -> List[BarData]:
@@ -153,7 +154,15 @@ def main() -> None:
     parser.add_argument("--expire-after-bars", type=int, default=3)
     parser.add_argument("--volume", type=Decimal, default=Decimal("1"))
     parser.add_argument("--database", default="data/backtest_results.sqlite3")
+    parser.add_argument(
+        "--html",
+        type=Path,
+        help="Standalone HTML report (default: database path with .html extension)",
+    )
     args = parser.parse_args()
+    html_path = args.html or Path(args.database).with_suffix(".html")
+    if html_path.resolve() in (Path(args.database).resolve(), Path(args.data).resolve()):
+        parser.error("--html must not overwrite the database or input parquet")
     if args.max_bars < 0:
         parser.error("--max-bars cannot be negative")
     if args.expire_after_bars <= 0:
@@ -186,9 +195,11 @@ def main() -> None:
     )
     result = SimulationEngine(context).run()
     SimulationResultStore(args.database).save(result)
+    generate_simulation_html_report(result, html_path)
     for key, value in result.metrics.items():
         print("{}: {}".format(key, value))
     print("saved result {} to {}".format(result.id, args.database))
+    print("HTML report: {}".format(html_path.resolve()))
 
 
 if __name__ == "__main__":
