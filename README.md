@@ -169,6 +169,18 @@ a declarative trading language has not been implemented.
 
 Backtest execution, background jobs and notifications are not yet available:
 the API returns 503 for execution and the UI disables the run button.
+Genetic optimization drafts can refer to a saved setup and contain numeric
+parameter ranges with inclusive, step-aligned endpoints, population size,
+generations, seed and fitness criterion. Range endpoints are checked against
+the algorithm's parameter schema; proposed candidates must also be validated
+individually by a future runner. Optimization execution, progress, partial
+results and restart checkpoints are not implemented. Range values support up to
+24 digits and 12 decimal places.
+
+Existing results can show recorded equity and closed trades. Their recorded
+equity is graphed approximately per account, while the raw result retains
+its original values. Historical results do not contain the OHLC data and
+decision snapshots needed for a price chart or strategy debugger.
 
 To run the API and browser tests:
 

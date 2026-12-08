@@ -8,6 +8,9 @@ const form = document.querySelector("#setup-form");
 const message = document.querySelector("#form-message");
 const setupList = document.querySelector("#setups");
 const resultList = document.querySelector("#results");
+const optimizationForm = document.querySelector("#optimization-form");
+const optimizationMessage = document.querySelector("#optimization-message");
+const optimizationList = document.querySelector("#optimizations");
 const rulesForm = document.querySelector("#rules-form");
 const rulesMessage = document.querySelector("#rules-message");
 const rulesList = document.querySelector("#trading-rules");
@@ -15,6 +18,7 @@ const algorithmSelect = form.elements.algorithm;
 const sourceSelect = form.elements.source_kind;
 const moreResults = document.querySelector("#more-results");
 let catalog = [];
+let savedSetups = [];
 let uploadedFile = null;
 let uploadedId = null;
 let resultOffset = 0;
@@ -25,7 +29,9 @@ function showLogin() {
   setupList.replaceChildren();
   resultList.replaceChildren();
   rulesList.replaceChildren();
+  optimizationList.replaceChildren();
   catalog = [];
+  savedSetups = [];
   uploadedFile = null;
   uploadedId = null;
 }
@@ -48,7 +54,7 @@ async function showWorkspace() {
   workspace.hidden = false;
   loginMessage.textContent = "";
   resultOffset = 0;
-  await Promise.all([loadAlgorithms(), loadSetups(), loadTradingRules(), loadResults(true)]);
+  await Promise.all([loadAlgorithms(), loadSetups(), loadTradingRules(), loadOptimizations(), loadResults(true)]);
 }
 
 function renderParameters() {
@@ -98,6 +104,7 @@ async function loadAlgorithms() {
       algorithmSelect.append(option);
     }
     renderParameters();
+    renderOptimizationRanges();
   } catch (error) {
     container.textContent = `Unable to load algorithms: ${error.message}`;
     container.classList.add("error");
@@ -107,6 +114,22 @@ async function loadAlgorithms() {
 async function loadSetups() {
   try {
     const setups = await request("/api/setups");
+    savedSetups = setups;
+    const setupSelect = optimizationForm.elements.setup_id;
+    const selected = setupSelect.value;
+    setupSelect.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "Select a saved setup";
+    setupSelect.append(placeholder);
+    for (const record of setups) {
+      const option = document.createElement("option");
+      option.value = record.id;
+      option.textContent = `${record.setup.name} · ${record.setup.trading_pair}`;
+      setupSelect.append(option);
+    }
+    setupSelect.value = setups.some(record => record.id === selected) ? selected : "";
+    renderOptimizationRanges();
     setupList.replaceChildren();
     if (!setups.length) {
       setupList.textContent = "No saved setups yet.";
@@ -125,6 +148,74 @@ async function loadSetups() {
   } catch (error) {
     setupList.textContent = `Unable to load setups: ${error.message}`;
     setupList.classList.add("error");
+  }
+}
+
+function renderOptimizationRanges() {
+  const container = document.querySelector("#optimization-ranges");
+  container.replaceChildren();
+  const record = savedSetups.find(item => item.id === optimizationForm.elements.setup_id.value);
+  const algorithm = record && catalog.find(item => item.id === record.setup.algorithm);
+  if (!algorithm) {
+    if (record && catalog.length) addText(container, "p", "This setup's algorithm is unavailable; save a current setup to configure optimization.");
+    return;
+  }
+  for (const [name, property] of Object.entries(algorithm.parameters.properties)) {
+    const choices = property.anyOf || [property];
+    if (!choices.some(choice => choice.type === "integer" || choice.type === "number")) continue;
+    const group = document.createElement("fieldset");
+    group.dataset.parameter = name;
+    const title = property.title || name.replaceAll("_", " ");
+    const toggleLabel = document.createElement("label");
+    toggleLabel.className = "checkbox";
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggleLabel.append(toggle, document.createTextNode(`Optimize ${title}`));
+    group.append(toggleLabel);
+    const fields = document.createElement("div");
+    fields.className = "grid";
+    for (const key of ["start", "end", "step"]) {
+      const label = document.createElement("label");
+      label.textContent = `${title} ${key}`;
+      const input = document.createElement("input");
+      input.type = "number";
+      input.step = "any";
+      input.dataset.range = key;
+      input.disabled = true;
+      input.required = true;
+      input.value = key === "step" ? "1" : String(record.setup.parameters[name]);
+      label.append(input);
+      fields.append(label);
+    }
+    toggle.addEventListener("change", () => {
+      for (const input of fields.querySelectorAll("input")) input.disabled = !toggle.checked;
+    });
+    group.append(fields);
+    container.append(group);
+  }
+}
+
+async function loadOptimizations() {
+  try {
+    const records = await request("/api/optimizations");
+    optimizationList.replaceChildren();
+    if (!records.length) {
+      optimizationList.textContent = "No saved optimization drafts yet.";
+      return;
+    }
+    for (const record of records) {
+      const card = document.createElement("details");
+      card.className = "setup";
+      const title = document.createElement("summary");
+      title.textContent = `${record.draft.name} · draft`;
+      const detail = document.createElement("pre");
+      detail.textContent = JSON.stringify(record.draft, null, 2);
+      card.append(title, detail);
+      optimizationList.append(card);
+    }
+  } catch (error) {
+    optimizationList.textContent = `Unable to load optimization drafts: ${error.message}`;
+    optimizationList.classList.add("error");
   }
 }
 
@@ -152,6 +243,131 @@ async function loadTradingRules() {
   }
 }
 
+function addText(parent, tag, text) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  parent.append(element);
+  return element;
+}
+
+function renderBalanceHistory(parent, history) {
+  addText(parent, "h4", "Wealth evolution");
+  if (!Array.isArray(history) || !history.length) {
+    addText(parent, "p", "No balance history was saved for this result.");
+    return;
+  }
+  if (history.some(row => !row || typeof row.account_id !== "string" ||
+      typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp)) ||
+      (typeof row.equity !== "string" && typeof row.equity !== "number") ||
+      String(row.equity).trim() === "" || !Number.isFinite(Number(row.equity)))) {
+    addText(parent, "p", "Cannot display wealth: the saved balance history is invalid.");
+    return;
+  }
+  const accounts = [...new Set(history.map(row => row.account_id))];
+  const label = addText(parent, "label", "Account");
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", "Account");
+  for (const account of accounts) {
+    const option = document.createElement("option");
+    option.value = account;
+    option.textContent = account;
+    select.append(option);
+  }
+  label.append(select);
+  const chart = document.createElement("div");
+  parent.append(chart);
+  function draw() {
+    chart.replaceChildren();
+    const rows = history.filter(row => row.account_id === select.value)
+      .map(row => ({ timestamp: row.timestamp, time: Date.parse(row.timestamp), equity: Number(row.equity) }))
+      .sort((a, b) => a.time - b.time);
+    const times = rows.map(row => row.time);
+    const values = rows.map(row => row.equity);
+    const first = times[0], last = times[times.length - 1];
+    let min = values[0], max = values[0];
+    for (const value of values) { min = Math.min(min, value); max = Math.max(max, value); }
+    if (!Number.isFinite(max - min)) {
+      addText(chart, "p", "Cannot display wealth: the saved equity range is too large to chart.");
+      return;
+    }
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 800 240");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", `Equity over time for account ${select.value}`);
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke", "#126554");
+    line.setAttribute("stroke-width", "2");
+    line.setAttribute("points", rows.map(row => {
+      const x = first === last ? 400 : 10 + 780 * ((row.time - first) / (last - first));
+      const y = min === max ? 120 : 230 - 220 * ((row.equity - min) / (max - min));
+      return `${x},${y}`;
+    }).join(" "));
+    svg.append(line);
+    if (rows.length === 1) {
+      const point = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      point.setAttribute("cx", "400");
+      point.setAttribute("cy", "120");
+      point.setAttribute("r", "4");
+      point.setAttribute("fill", "#126554");
+      svg.append(point);
+    }
+    chart.append(svg);
+    addText(chart, "p", `Equity range: ${min} to ${max}; ${rows[0].timestamp} to ${rows[rows.length - 1].timestamp}. Chart values are approximate.`);
+  }
+  select.addEventListener("change", draw);
+  draw();
+}
+
+function renderTrades(parent, trades) {
+  addText(parent, "h4", "Closed trades");
+  if (!Array.isArray(trades) || !trades.length) {
+    addText(parent, "p", "No closed trades were saved for this result.");
+    return;
+  }
+  const wrapper = document.createElement("div");
+  wrapper.className = "table-scroll";
+  const table = document.createElement("table");
+  const head = document.createElement("thead");
+  const heading = document.createElement("tr");
+  const columns = [
+    ["Opened", "opened_at"], ["Closed", "timestamp"], ["Pair", "pair_code"],
+    ["Side", "side"], ["Volume", "volume"], ["Entry", "entry_price"],
+    ["Exit", "exit_price"], ["Net P&L", "net_pnl"], ["Reason", "reason"],
+  ];
+  for (const [title] of columns) addText(heading, "th", title);
+  head.append(heading);
+  table.append(head);
+  const body = document.createElement("tbody");
+  table.append(body);
+  wrapper.append(table);
+  parent.append(wrapper);
+  const more = addText(parent, "button", "Show more trades");
+  more.type = "button";
+  let offset = 0;
+  function appendPage() {
+    for (const trade of trades.slice(offset, offset + 100)) {
+      const row = document.createElement("tr");
+      for (const [, key] of columns) {
+        let value = trade?.[key];
+        if (key === "side") value = value === 1 ? "Long" : value === -1 ? "Short" : value;
+        addText(row, "td", value === null || value === undefined ? "—" : String(value));
+      }
+      body.append(row);
+    }
+    offset += 100;
+    more.hidden = offset >= trades.length;
+  }
+  more.addEventListener("click", appendPage);
+  appendPage();
+}
+
+function renderResult(parent, result) {
+  renderBalanceHistory(parent, result.balance_history);
+  renderTrades(parent, result.trades);
+  addText(parent, "p", "OHLC charts and signal debugging are not implemented for saved results; historical records lack market data and decision snapshots.");
+}
+
 async function loadResults(reset) {
   if (reset) {
     resultOffset = 0;
@@ -168,19 +384,22 @@ async function loadResults(reset) {
       title.textContent = `${result.completed_at} · Payoff: ${result.payoff}`;
       const detail = document.createElement("pre");
       detail.textContent = JSON.stringify(result.metrics, null, 2);
+      const visual = document.createElement("div");
       const view = document.createElement("button");
       view.type = "button";
       view.textContent = "Load full result";
       view.addEventListener("click", async () => {
         view.disabled = true;
         try {
-          detail.textContent = JSON.stringify(await request(`/api/results/${encodeURIComponent(result.id)}`), null, 2);
+          const full = await request(`/api/results/${encodeURIComponent(result.id)}`);
+          detail.textContent = JSON.stringify(full, null, 2);
+          renderResult(visual, full);
         } catch (error) {
           detail.textContent = `Unable to load result: ${error.message}`;
           view.disabled = false;
         }
       });
-      card.append(title, detail, view);
+      card.append(title, visual, view, detail);
       resultList.append(card);
     }
     resultOffset += page.results.length;
@@ -238,8 +457,40 @@ document.querySelector("#logout").addEventListener("click", async () => {
 
 algorithmSelect.addEventListener("change", renderParameters);
 sourceSelect.addEventListener("change", updateSource);
+optimizationForm.elements.setup_id.addEventListener("change", renderOptimizationRanges);
 form.elements.source_file.addEventListener("change", () => { uploadedFile = null; uploadedId = null; });
 moreResults.addEventListener("click", () => loadResults(false));
+
+optimizationForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = optimizationForm.querySelector('button[type="submit"]');
+  button.disabled = true;
+  optimizationMessage.textContent = "Saving…";
+  optimizationMessage.classList.remove("error");
+  try {
+    const draft = Object.fromEntries(new FormData(optimizationForm).entries());
+    draft.ranges = {};
+    for (const group of document.querySelectorAll("#optimization-ranges fieldset")) {
+      if (!group.querySelector('input[type="checkbox"]').checked) continue;
+      draft.ranges[group.dataset.parameter] = {};
+      for (const input of group.querySelectorAll("[data-range]")) {
+        draft.ranges[group.dataset.parameter][input.dataset.range] = input.value;
+      }
+    }
+    await request("/api/optimizations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(draft),
+    });
+    optimizationMessage.textContent = "Optimization draft saved. Execution is not available yet.";
+    await loadOptimizations();
+  } catch (error) {
+    optimizationMessage.classList.add("error");
+    optimizationMessage.textContent = `Unable to save: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 rulesForm.addEventListener("submit", async event => {
   event.preventDefault();

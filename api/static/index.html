@@ -70,6 +70,25 @@
             </div>
             <p id="form-message" role="status" aria-live="polite"></p>
           </form>
+          <h2>Fast genetic optimization draft</h2>
+          <p>Save numeric parameter ranges for a setup; session times cannot be optimized yet. Endpoints must be reachable by the chosen step. Optimization execution, progress, partial results and restart checkpoints are not available yet.</p>
+          <form id="optimization-form">
+            <label>Optimization name <input name="name" required maxlength="100"></label>
+            <label>Backtest setup <select name="setup_id" required></select></label>
+            <div class="grid">
+              <label>Fitness to maximize <select name="fitness"><option value="recovery_factor">Recovery factor</option><option value="net_profit">Net profit</option><option value="sharpe_ratio">Sharpe ratio</option></select></label>
+              <label>Population <input name="population" type="number" min="2" max="100000" step="1" value="20" required></label>
+              <label>Generations <input name="generations" type="number" min="1" max="100000" step="1" value="50" required></label>
+              <label>Random seed <input name="seed" type="number" min="0" max="4294967295" step="1" value="42" required></label>
+            </div>
+            <p>Future jobs are intended to resume from persisted checkpoints after a restart.</p>
+            <div id="optimization-ranges"></div>
+            <div class="actions">
+              <button type="submit">Save optimization draft</button>
+              <button type="button" disabled title="Optimization execution is not available yet">Run optimization</button>
+            </div>
+            <p id="optimization-message" role="status" aria-live="polite"></p>
+          </form>
           <h2>Linear contract rule drafts</h2>
           <p>Saved per exact broker and pair. Saving replaces any existing draft for that pair. These rules are not used for execution yet.</p>
           <form id="rules-form">
@@ -95,6 +114,10 @@
           <section class="panel">
             <h2>Saved setups</h2>
             <div id="setups" aria-live="polite">Loading setups…</div>
+          </section>
+          <section class="panel result-panel">
+            <h2>Saved optimization drafts</h2>
+            <div id="optimizations" aria-live="polite">Loading optimization drafts…</div>
           </section>
           <section class="panel result-panel">
             <h2>Saved rule drafts</h2>

@@ -3,9 +3,11 @@
 import re
 import sys
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, localcontext
+from itertools import product
 from typing import Any, Dict, Literal, Optional
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -105,3 +107,51 @@ class BacktestSetup(BaseModel):
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError("timezone must be a valid IANA timezone") from exc
         return self
+
+
+class ParameterRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: Decimal = Field(allow_inf_nan=False, max_digits=24, decimal_places=12)
+    end: Decimal = Field(allow_inf_nan=False, max_digits=24, decimal_places=12)
+    step: Decimal = Field(gt=0, allow_inf_nan=False, max_digits=24, decimal_places=12)
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "ParameterRange":
+        if self.start > self.end:
+            raise ValueError("range start must not exceed its end")
+        with localcontext() as context:
+            context.prec = 64
+            if (self.end - self.start) % self.step:
+                raise ValueError("range end must be reachable by its step")
+        return self
+
+
+class OptimizationDraft(BaseModel):
+    """A saved genetic optimization setup, not an executing job."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=100)
+    setup_id: UUID
+    ranges: Dict[str, ParameterRange] = Field(min_length=1, max_length=16)
+    method: Literal["fast_genetic"] = "fast_genetic"
+    fitness: Literal["recovery_factor", "net_profit", "sharpe_ratio"] = "recovery_factor"
+    population: int = Field(ge=2, le=100000)
+    generations: int = Field(ge=1, le=100000)
+    seed: int = Field(ge=0, le=4294967295)
+    interruption_policy: Literal["resume"] = "resume"
+
+    def validate_for_setup(self, setup: BacktestSetup) -> None:
+        parameter_model = PARAMETERS[setup.algorithm]
+        for name, bounds in self.ranges.items():
+            field = parameter_model.model_fields.get(name)
+            if field is None or field.annotation not in (int, Decimal):
+                raise ValueError("range parameter {} is not numeric".format(name))
+            if field.annotation is int and any(
+                value != value.to_integral_value()
+                for value in (bounds.start, bounds.end, bounds.step)
+            ):
+                raise ValueError("range parameter {} requires whole numbers".format(name))
+        names = tuple(self.ranges)
+        endpoints = ((self.ranges[name].start, self.ranges[name].end) for name in names)
+        for values in product(*endpoints):
+            parameter_model.model_validate({**setup.parameters, **dict(zip(names, values))})

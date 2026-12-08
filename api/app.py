@@ -15,9 +15,14 @@ from fastapi.staticfiles import StaticFiles
 
 from api.auth import LocalAuth, LoginRateLimitError, SESSION_SECONDS
 from api.catalog import algorithms as algorithm_catalog
-from api.models.schemas import BacktestSetup, LinearTradingRulesDraft, LoginRequest
+from api.models.schemas import (
+    BacktestSetup,
+    LinearTradingRulesDraft,
+    LoginRequest,
+    OptimizationDraft,
+)
 from api.results import ResultReader
-from api.store import SetupStore, TradingRulesStore
+from api.store import OptimizationStore, SetupStore, TradingRulesStore
 from api.uploads import UploadStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -31,6 +36,7 @@ def create_app(database_path: Path) -> FastAPI:
     async def lifespan(app: FastAPI):
         app.state.auth = LocalAuth(os.environ.get("BACKTEST_APP_PASSWORD", ""))
         app.state.store = SetupStore(database_path)
+        app.state.optimizations = OptimizationStore(database_path)
         app.state.trading_rules = TradingRulesStore(database_path)
         app.state.uploads = UploadStore(database_path.parent / (database_path.stem + "_uploads"))
         app.state.results = ResultReader(
@@ -80,6 +86,7 @@ def create_app(database_path: Path) -> FastAPI:
             "/api/setups",
             "/api/auth/login",
             "/api/trading-rules",
+            "/api/optimizations",
         ):
             content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
@@ -152,6 +159,29 @@ def create_app(database_path: Path) -> FastAPI:
                 raise HTTPException(status_code=422, detail="Uploaded data source not found")
             request.app.state.uploads.check_timestamp(identifier, setup.timestamp_column)
         return request.app.state.store.save(setup)
+
+    @app.get("/api/optimizations")
+    def optimizations(request: Request):
+        return request.app.state.optimizations.list()
+
+    @app.post("/api/optimizations", status_code=201)
+    def save_optimization(draft: OptimizationDraft, request: Request):
+        record = request.app.state.store.get(str(draft.setup_id))
+        if record is None:
+            raise HTTPException(status_code=404, detail="Backtest setup not found")
+        try:
+            setup = BacktestSetup.model_validate(record["setup"])
+            draft.validate_for_setup(setup)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return request.app.state.optimizations.save(draft)
+
+    @app.post("/api/optimization-runs")
+    def start_optimization():
+        raise HTTPException(
+            status_code=503,
+            detail="Optimization is unavailable until causal execution and resumable genetic jobs are implemented.",
+        )
 
     @app.post("/api/uploads", status_code=201)
     async def upload(request: Request):

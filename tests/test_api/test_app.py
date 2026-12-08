@@ -242,6 +242,75 @@ def test_daily_open_comparison_setups_are_validated(tmp_path, setup_data):
         assert client.post("/api/runs").status_code == 503
 
 
+def test_optimization_drafts_validate_ranges_and_persist(tmp_path, setup_data):
+    path = tmp_path / "setups.sqlite3"
+    setup_data.update(
+        algorithm="simple-moving-average",
+        parameters={"fast_window": 5, "slow_window": 20, "volume": "1"},
+    )
+    with client_for(path) as client:
+        assert client.get("/api/optimizations").status_code == 401
+        login(client)
+        setup = client.post("/api/setups", json=setup_data).json()
+        draft = {
+            "name": "WIN genetic",
+            "setup_id": setup["id"],
+            "population": 20,
+            "generations": 50,
+            "seed": 42,
+            "ranges": {
+                "fast_window": {"start": "2", "end": "10", "step": "2"},
+                "slow_window": {"start": "20", "end": "30", "step": "5"},
+                "volume": {"start": "0.5", "end": "2", "step": "0.5"},
+            },
+        }
+        assert client.post("/api/optimizations", content="{}").status_code == 415
+        assert (
+            client.post(
+                "/api/optimizations", json=draft, headers={"Origin": "https://attacker.example"}
+            ).status_code
+            == 403
+        )
+        saved = client.post("/api/optimizations", json=draft)
+        assert saved.status_code == 201
+        saved = saved.json()
+        assert saved["status"] == "draft"
+        assert saved["draft"]["fitness"] == "recovery_factor"
+        assert saved["draft"]["method"] == "fast_genetic"
+        assert saved["draft"]["interruption_policy"] == "resume"
+        assert saved["draft"]["ranges"] == draft["ranges"]
+        invalid_ranges = [
+            {"fast_window": {"start": "2", "end": "9", "step": "2"}},
+            {"fast_window": {"start": "2", "end": "10", "step": "0"}},
+            {"fast_window": {"start": "2.5", "end": "3.5", "step": "1"}},
+            {"fast_window": {"start": "10", "end": "2", "step": "2"}},
+            {"fast_window": {"start": "2", "end": "20", "step": "2"}},
+            {"volume": {"start": "0", "end": "2", "step": "1"}},
+            {"volume": {"start": "NaN", "end": "2", "step": "1"}},
+            {"unknown": {"start": "1", "end": "2", "step": "1"}},
+            {},
+        ]
+        for ranges in invalid_ranges:
+            response = client.post("/api/optimizations", json={**draft, "ranges": ranges})
+            assert response.status_code == 422, (ranges, response.text)
+        assert (
+            client.post("/api/optimizations", json={**draft, "setup_id": str(uuid4())}).status_code
+            == 404
+        )
+        assert client.post("/api/optimization-runs").status_code == 503
+        assert client.get("/api/optimizations").json() == [saved]
+        decimal_draft = {
+            **draft,
+            "name": "Decimal range",
+            "ranges": {"volume": {"start": "0.1", "end": "0.3", "step": "0.1"}},
+        }
+        assert client.post("/api/optimizations", json=decimal_draft).status_code == 201
+    with client_for(path) as client:
+        login(client)
+        persisted = client.get("/api/optimizations").json()
+        assert len(persisted) == 2 and persisted[1] == saved
+
+
 def test_linear_rule_drafts_persist_replace_and_validate(tmp_path):
     path = tmp_path / "setups.sqlite3"
     rules = {

@@ -5,10 +5,10 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from api.models.schemas import BacktestSetup, LinearTradingRulesDraft
+from api.models.schemas import BacktestSetup, LinearTradingRulesDraft, OptimizationDraft
 
 
 class SetupStore:
@@ -48,6 +48,52 @@ class SetupStore:
                 "ORDER BY created_at DESC, rowid DESC"
             ).fetchall()
         return [{"id": row[0], "created_at": row[1], "setup": json.loads(row[2])} for row in rows]
+
+    def get(self, identifier: str) -> Optional[Dict[str, Any]]:
+        with sqlite3.connect(str(self.path)) as connection:
+            row = connection.execute(
+                "SELECT id, created_at, setup_json FROM backtest_setups WHERE id = ?",
+                (identifier,),
+            ).fetchone()
+        return {"id": row[0], "created_at": row[1], "setup": json.loads(row[2])} if row else None
+
+
+class OptimizationStore:
+    """Persist optimization configurations, not jobs or results."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        with sqlite3.connect(str(path)) as connection:
+            connection.execute("""CREATE TABLE IF NOT EXISTS optimization_drafts (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    draft_json TEXT NOT NULL
+                )""")
+
+    def save(self, draft: OptimizationDraft) -> Dict[str, Any]:
+        record = {
+            "id": str(uuid4()),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "status": "draft",
+            "draft": draft.model_dump(mode="json"),
+        }
+        with sqlite3.connect(str(self.path)) as connection:
+            connection.execute(
+                "INSERT INTO optimization_drafts (id, created_at, draft_json) VALUES (?, ?, ?)",
+                (record["id"], record["created_at"], json.dumps(record["draft"])),
+            )
+        return record
+
+    def list(self) -> List[Dict[str, Any]]:
+        with sqlite3.connect(str(self.path)) as connection:
+            rows = connection.execute(
+                "SELECT id, created_at, draft_json FROM optimization_drafts "
+                "ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
+        return [
+            {"id": row[0], "created_at": row[1], "status": "draft", "draft": json.loads(row[2])}
+            for row in rows
+        ]
 
 
 class TradingRulesStore:

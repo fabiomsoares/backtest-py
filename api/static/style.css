@@ -29,6 +29,10 @@ button:disabled { background: #d7ddde; color: #526267; cursor: not-allowed; }
 .setup p { margin: 5px 0; font-size: .9rem; }
 .setup summary { cursor: pointer; font-weight: 700; }
 pre { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; }
+.table-scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+th, td { padding: 6px; border-bottom: 1px solid #d6e0e1; text-align: left; white-space: nowrap; }
+svg { width: 100%; height: auto; }
 [hidden] { display: none !important; }
 .error { color: #a51f24; }
 @media (max-width: 760px) { .layout, .grid { grid-template-columns: 1fr; } }
