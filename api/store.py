@@ -127,7 +127,7 @@ class TradingRulesStore:
                     rules.trading_pair,
                     now,
                     now,
-                    json.dumps(rules.model_dump(mode="json")),
+                    json.dumps(rules.model_dump(mode="json", exclude_none=True)),
                 ),
             )
             row = connection.execute(

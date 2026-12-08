@@ -32,6 +32,15 @@ class TwoCandleParameters(Parameters):
     expire_after_bars: int = Field(default=3, ge=1)
 
 
+class OneBarMomentumParameters(Parameters):
+    """Buy after an up bar and close after the following bar completes.
+
+    Both market actions require next-open execution, which is not available yet.
+    """
+
+    volume: Decimal = Field(default=Decimal("1"), gt=0, allow_inf_nan=False, title="Volume")
+
+
 class ConsecutiveLimitParameters(Parameters):
     opening_time: time = time(9, 30)
     closing_time: time = time(17)
@@ -79,6 +88,7 @@ class DailyOpenComparisonParameters(Parameters):
 PARAMETERS: Dict[str, Type[Parameters]] = {
     "simple-moving-average": SMAParameters,
     "two-candle-limit": TwoCandleParameters,
+    "one-bar-momentum": OneBarMomentumParameters,
     "consecutive-limit": ConsecutiveLimitParameters,
     "daily-open-comparison": DailyOpenComparisonParameters,
 }
@@ -86,6 +96,7 @@ PARAMETERS: Dict[str, Type[Parameters]] = {
 DETAILS = {
     "simple-moving-average": ("Simple moving average", "implemented"),
     "two-candle-limit": ("Two-candle limit", "implemented"),
+    "one-bar-momentum": ("One-bar momentum", "implemented"),
     "consecutive-limit": ("Consecutive candle limit", "planned"),
     "daily-open-comparison": ("Daily open comparison", "planned"),
 }

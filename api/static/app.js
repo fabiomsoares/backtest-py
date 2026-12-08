@@ -502,6 +502,10 @@ rulesForm.addEventListener("submit", async event => {
     const rules = Object.fromEntries(new FormData(rulesForm).entries());
     rules.carry_monthly_losses = rules.carry_monthly_losses === "true";
     rules.carry_unused_withholding = rules.carry_unused_withholding === "true";
+    for (const name of ["tax_settlement", "partial_month_settlement", "tax_rounding", "currency_places"]) {
+      if (rules[name] === "") delete rules[name];
+    }
+    if (rules.currency_places !== undefined) rules.currency_places = Number(rules.currency_places);
     await request("/api/trading-rules", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

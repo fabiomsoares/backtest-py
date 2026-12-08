@@ -64,6 +64,7 @@ def test_setup_persists_across_application_restarts(tmp_path, setup_data):
             "two-candle-limit",
             "simple-moving-average",
             "daily-open-comparison",
+            "one-bar-momentum",
         }
         assert (
             next(item for item in catalog if item["id"] == "consecutive-limit")["status"]
@@ -325,6 +326,10 @@ def test_linear_rule_drafts_persist_replace_and_validate(tmp_path):
         "monthly_tax_percent": "20",
         "carry_monthly_losses": True,
         "carry_unused_withholding": True,
+        "tax_settlement": "local_period_end",
+        "partial_month_settlement": "pending",
+        "tax_rounding": "half_up",
+        "currency_places": 2,
     }
     with client_for(path) as client:
         assert client.get("/api/trading-rules").status_code == 401
@@ -345,6 +350,8 @@ def test_linear_rule_drafts_persist_replace_and_validate(tmp_path):
             {"monthly_tax_percent": "101"},
             {"round_trip_fee_per_contract": "-1"},
             {"carry_unused_withholding": "true"},
+            {"tax_rounding": "floor"},
+            {"currency_places": True},
         ):
             assert client.post("/api/trading-rules", json={**rules, **changes}).status_code == 422
         assert client.get("/api/trading-rules").json() == [created]
@@ -357,6 +364,14 @@ def test_linear_rule_drafts_persist_replace_and_validate(tmp_path):
         assert replaced["created_at"] == created["created_at"]
         assert replaced["rules"] == rules
         assert client.get("/api/trading-rules").json() == [replaced]
+        legacy = {
+            key: value
+            for key, value in rules.items()
+            if key
+            not in {"tax_settlement", "partial_month_settlement", "tax_rounding", "currency_places"}
+        }
+        legacy["trading_pair"] = "OLD"
+        assert client.post("/api/trading-rules", json=legacy).json()["rules"] == legacy
 
 
 def test_upload_requires_auth_valid_parquet_and_existing_reference(

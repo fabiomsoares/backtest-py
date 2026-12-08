@@ -77,6 +77,7 @@ from backtest.models.simulation import (
     TradingAction,
 )
 from backtest.repositories.simulation_results import SimulationResultStore
+from backtest.strategies.one_bar_momentum import OneBarMomentumAlgorithm
 from backtest.strategies.simulation_sma import SimpleMovingAverageAlgorithm
 from backtest.strategies.two_candle_limit import TwoCandleLimitAlgorithm
 
@@ -126,6 +127,7 @@ __all__ = [
     "TradingAction",
     "TradingActionType",
     "SimpleMovingAverageAlgorithm",
+    "OneBarMomentumAlgorithm",
     "TwoCandleLimitAlgorithm",
     # Repository & Configuration
     "BacktestContext",

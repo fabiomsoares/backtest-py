@@ -104,8 +104,12 @@
               <label>Monthly tax on net profit (%) <input name="monthly_tax_percent" type="number" min="0" max="100" step="any" required></label>
               <label>Carry monthly losses forward <select name="carry_monthly_losses" required><option value="">Select</option><option value="true">Yes</option><option value="false">No</option></select></label>
               <label>Carry unused withholding forward <select name="carry_unused_withholding" required><option value="">Select</option><option value="true">Yes</option><option value="false">No</option></select></label>
+              <label>Tax settlement <select name="tax_settlement"><option value="">Not configured</option><option value="local_period_end">Local period end</option></select></label>
+              <label>Partial-month tax <select name="partial_month_settlement"><option value="">Not configured</option><option value="pending">Leave pending</option></select></label>
+              <label>Tax rounding <select name="tax_rounding"><option value="">Not configured</option><option value="half_up">Half up</option></select></label>
+              <label>Currency decimal places <input name="currency_places" type="number" min="0" max="12" step="1"></label>
             </div>
-            <p>Daily withholding is credited against monthly tax. Net profit means realized profit after fees.</p>
+            <p>Daily withholding is credited against monthly tax. Net profit means realized profit after fees. Tax timing and rounding can be left unconfigured in a draft; only the listed conventions are supported so far.</p>
             <button type="submit">Save or replace rule draft</button>
             <p id="rules-message" role="status" aria-live="polite"></p>
           </form>

@@ -177,6 +177,16 @@ individually by a future runner. Optimization execution, progress, partial
 results and restart checkpoints are not implemented. Range values support up to
 24 digits and 12 decimal places.
 
+The standalone market clock exposes completed bars separately from bar opens,
+and the period-based tax ledger supports daily withholding, monthly tax and
+carry-forward. Neither is connected to simulation execution yet. Trading-rule
+drafts can record local period-end settlement, pending partial-month tax and
+half-up rounding; older or incomplete drafts may leave these unspecified.
+The one-bar momentum algorithm generates a buy signal after an up bar and a
+close signal after the following bar; it requires completed-bar callbacks and
+rejects the legacy simulation engine's start-of-bar callbacks. It cannot yet
+be run through the workspace.
+
 Existing results can show recorded equity and closed trades. Their recorded
 equity is graphed approximately per account, while the raw result retains
 its original values. Historical results do not contain the OHLC data and

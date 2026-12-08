@@ -1,9 +1,10 @@
 """Tests for causal simulation execution."""
 
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Iterable, List
+from uuid import uuid4
 
 import pytest
 
@@ -12,8 +13,10 @@ from backtest import (
     AlgorithmBinding,
     AlgorithmStartState,
     AlgorithmState,
+    OneBarMomentumAlgorithm,
     Parameter,
     PositionMode,
+    PositionSnapshot,
     SimulationAccount,
     SimulationContext,
     SimulationEngine,
@@ -183,6 +186,69 @@ def test_algorithm_initialization_does_not_expose_first_or_future_bars() -> None
         assert not hasattr(state, "market_history")
         assert not hasattr(state, "timestamp")
     assert algorithm.starts[0] == algorithm.starts[1]
+
+
+def test_one_bar_momentum_requires_completed_bars_and_produces_simple_signals() -> None:
+    context = make_context()
+    binding = context.bindings[0]
+    engine = SimulationEngine(context)
+    engine._reset()
+    bar = replace(
+        make_bars(["100"])[0],
+        timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+        high=Decimal("102"),
+        low=Decimal("99"),
+        close=Decimal("101"),
+    )
+    state = engine._algorithm_state(binding, bar)
+    algorithm = OneBarMomentumAlgorithm()
+    with pytest.raises(ValueError, match="completed bar"):
+        tuple(algorithm.on_bar(state))
+
+    completed = replace(state, timestamp=bar.timestamp + timedelta(minutes=1))
+    actions = tuple(algorithm.on_bar(completed))
+    assert len(actions) == 1
+    assert actions[0].action_type == TradingActionType.OPEN
+    assert actions[0].side == 1 and actions[0].volume == Decimal("1")
+    flat = replace(completed, current_bar=replace(bar, close=bar.open))
+    down = replace(completed, current_bar=replace(bar, close=Decimal("99")))
+    assert tuple(algorithm.on_bar(flat)) == ()
+    assert tuple(algorithm.on_bar(down)) == ()
+
+    position = PositionSnapshot(
+        id=uuid4(),
+        account_id=binding.account_id,
+        broker_id=binding.broker_id,
+        pair_code=binding.pair_code,
+        algorithm_id=binding.id,
+        signed_volume=Decimal("2"),
+        entry_price=Decimal("100"),
+        current_price=Decimal("101"),
+        unrealized_pnl=Decimal("0.4"),
+        stop_loss=None,
+        take_profit=None,
+    )
+    actions = tuple(algorithm.on_bar(replace(completed, positions=(position,))))
+    assert len(actions) == 1
+    assert actions[0].action_type == TradingActionType.CLOSE
+    assert actions[0].volume == Decimal("2") and actions[0].position_id == position.id
+    with pytest.raises(ValueError, match="volume"):
+        tuple(algorithm.on_bar(replace(flat, parameters={"binding_id": binding.id, "volume": "0"})))
+
+
+def test_one_bar_momentum_refuses_legacy_start_of_bar_execution() -> None:
+    context = make_context()
+    binding = replace(context.bindings[0], algorithm=OneBarMomentumAlgorithm())
+    context.bindings = [binding]
+    key = context.binding_key(binding)
+    context.market_data = {
+        key: [
+            replace(bar, timestamp=bar.timestamp.replace(tzinfo=timezone.utc))
+            for bar in context.market_data[key]
+        ]
+    }
+    with pytest.raises(ValueError, match="completed bar"):
+        SimulationEngine(context).run()
 
 
 def test_netting_merges_opposite_actions_and_hedging_keeps_them_separate() -> None:

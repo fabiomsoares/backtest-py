@@ -74,6 +74,10 @@ class LinearTradingRulesDraft(BaseModel):
     monthly_tax_percent: Decimal = Field(ge=0, le=100, allow_inf_nan=False)
     carry_monthly_losses: bool = Field(strict=True)
     carry_unused_withholding: bool = Field(strict=True)
+    tax_settlement: Optional[Literal["local_period_end"]] = None
+    partial_month_settlement: Optional[Literal["pending"]] = None
+    tax_rounding: Optional[Literal["half_up"]] = None
+    currency_places: Optional[int] = Field(default=None, ge=0, le=12, strict=True)
 
 
 class BacktestSetup(BaseModel):
