@@ -1,33 +1,50 @@
 """Local setup API tests."""
 
+import io
+import json
+import os
+import sqlite3
+import stat
+from types import SimpleNamespace
+from uuid import uuid4
+
 import pytest
 
 pytest.importorskip("fastapi", reason="Install the api extra to run API tests")
 pytest.importorskip("httpx", reason="Install the test-api extra to run API tests")
 
 from fastapi.testclient import TestClient
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from api.app import create_app
+from api.auth import LocalAuth, SESSION_SECONDS
+
+TEST_PASSWORD = "test-only-password"
+
+
+@pytest.fixture(autouse=True)
+def configured_password(monkeypatch, tmp_path):
+    monkeypatch.setenv("BACKTEST_APP_PASSWORD", TEST_PASSWORD)
+    monkeypatch.setenv("BACKTEST_RESULTS_DB", str(tmp_path / "results.sqlite3"))
+
+
+def login(client):
+    response = client.post("/api/auth/login", json={"password": TEST_PASSWORD})
+    assert response.status_code == 200
 
 
 @pytest.fixture
 def setup_data():
     return {
         "name": "WIN test",
-        "source_url": "https://example.com/WIN$NM15.parquet",
+        "algorithm": "consecutive-limit",
+        "broker": "XP",
+        "trading_pair": "WIN$NBRL",
+        "source": {"kind": "url", "url": "https://example.com/WIN$NM15.parquet"},
         "start_date": "2025-01-01",
         "end_date": "2025-02-01",
-        "opening_time": "09:30",
-        "closing_time": "17:00",
-        "hard_close_time": "17:30",
-        "consecutive_bars": 2,
-        "entry_offset": "5",
-        "channel_points": "200",
-        "risk_reward": "2",
-        "volume": "1",
-        "max_positions": 1,
-        "max_daily_losses": 2,
-        "max_daily_wins": 3,
+        "parameters": {"max_positions": 1, "max_daily_losses": 2, "max_daily_wins": 3},
     }
 
 
@@ -40,15 +57,27 @@ def client_for(path):
 def test_setup_persists_across_application_restarts(tmp_path, setup_data):
     path = tmp_path / "setups.sqlite3"
     with client_for(path) as client:
+        login(client)
         catalog = client.get("/api/algorithms").json()
-        assert catalog[0]["id"] == "consecutive-limit"
-        assert catalog[0]["status"] == "planned"
+        assert {item["id"] for item in catalog} == {
+            "consecutive-limit",
+            "two-candle-limit",
+            "simple-moving-average",
+            "daily-open-comparison",
+        }
+        assert (
+            next(item for item in catalog if item["id"] == "consecutive-limit")["status"]
+            == "planned"
+        )
         response = client.post("/api/setups", json=setup_data)
         assert response.status_code == 201
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
         saved = response.json()
-        assert saved["setup"]["source_url"] == setup_data["source_url"]
+        assert saved["setup"]["source"]["url"] == setup_data["source"]["url"]
         assert saved["setup"]["bar_minutes"] == 15
     with client_for(path) as client:
+        login(client)
         assert client.get("/api/setups").json() == [saved]
         response = client.post("/api/runs")
         assert response.status_code == 503
@@ -58,21 +87,43 @@ def test_setup_persists_across_application_restarts(tmp_path, setup_data):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"source_url": "http://example.com/file"},
-        {"source_url": "https://user:password@example.com/file"},
-        {"source_url": "https://example.com/file#fragment"},
+        {"source": {"kind": "url", "url": "http://example.com/file"}},
+        {"source": {"kind": "url", "url": "https://user:password@example.com/file"}},
+        {"source": {"kind": "url", "url": "https://example.com/file#fragment"}},
         {"start_date": "2025-03-01"},
-        {"opening_time": "17:30"},
-        {"closing_time": "18:00"},
-        {"hard_close_time": "17:30+01:00"},
-        {"channel_points": "NaN"},
-        {"consecutive_bars": 0},
+        {"timezone": "Not/A_Real_Zone"},
+        {"algorithm": "__import__('os')"},
+        {
+            "parameters": {
+                "opening_time": "17:30",
+                "max_positions": 1,
+                "max_daily_losses": 1,
+                "max_daily_wins": 1,
+            }
+        },
+        {
+            "parameters": {
+                "channel_points": "NaN",
+                "max_positions": 1,
+                "max_daily_losses": 1,
+                "max_daily_wins": 1,
+            }
+        },
+        {
+            "parameters": {
+                "consecutive_bars": 0,
+                "max_positions": 1,
+                "max_daily_losses": 1,
+                "max_daily_wins": 1,
+            }
+        },
         {"unexpected": True},
     ],
 )
 def test_invalid_setups_are_rejected_without_persistence(tmp_path, setup_data, changes):
     setup_data.update(changes)
     with client_for(tmp_path / "setups.sqlite3") as client:
+        login(client)
         assert client.post("/api/setups", json=setup_data).status_code == 422
         assert client.get("/api/setups").json() == []
 
@@ -82,10 +133,196 @@ def test_remote_and_cross_origin_requests_are_rejected(tmp_path, setup_data):
     with TestClient(app, base_url="http://127.0.0.1:8000", client=("192.0.2.1", 50000)) as client:
         assert client.get("/api/algorithms").status_code == 403
     with client_for(tmp_path / "setups.sqlite3") as client:
-        assert client.get("/api/algorithms", headers={"Host": "attacker.example"}).status_code == 403
-        assert client.post(
-            "/api/setups", json=setup_data, headers={"Origin": "https://attacker.example"}
-        ).status_code == 403
+        login(client)
+        assert (
+            client.get("/api/algorithms", headers={"Host": "attacker.example"}).status_code == 403
+        )
+        assert (
+            client.post(
+                "/api/setups", json=setup_data, headers={"Origin": "https://attacker.example"}
+            ).status_code
+            == 403
+        )
         assert client.post("/api/setups", content="{}").status_code == 415
         assert "frame-ancestors 'none'" in client.get("/").headers["content-security-policy"]
         assert client.get("/api/setups").json() == []
+
+
+def test_login_is_required_and_logout_invalidates_session(tmp_path):
+    with client_for(tmp_path / "setups.sqlite3") as client:
+        assert client.get("/api/algorithms").status_code == 401
+        assert client.post("/api/runs").status_code == 401
+        assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+        excessive = "private-test-input" * 100
+        invalid = client.post("/api/auth/login", json={"password": excessive})
+        assert invalid.status_code == 422
+        assert excessive not in invalid.text
+        response = client.post("/api/auth/login", json={"password": TEST_PASSWORD})
+        assert response.status_code == 200
+        cookie = response.headers["set-cookie"]
+        assert "HttpOnly" in cookie and "SameSite=strict" in cookie
+        assert client.get("/api/auth/session").status_code == 200
+        assert client.post("/api/auth/logout").status_code == 200
+        assert client.get("/api/setups").status_code == 401
+
+
+def test_missing_or_short_password_prevents_startup(tmp_path, monkeypatch):
+    monkeypatch.delenv("BACKTEST_APP_PASSWORD")
+    with pytest.raises(ValueError, match="BACKTEST_APP_PASSWORD"):
+        with client_for(tmp_path / "setups.sqlite3"):
+            pass
+
+
+def test_repeated_bad_passwords_are_rate_limited(tmp_path):
+    with client_for(tmp_path / "setups.sqlite3") as client:
+        for _ in range(8):
+            assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+        assert client.post("/api/auth/login", json={"password": TEST_PASSWORD}).status_code == 429
+
+
+def test_sessions_expire_and_logout_invalidates_tokens(monkeypatch):
+    clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr("api.auth.time", clock)
+    auth = LocalAuth(TEST_PASSWORD)
+    token = auth.login(TEST_PASSWORD)
+    assert token is not None and auth.authenticated(token)
+    clock.monotonic = lambda: SESSION_SECONDS
+    assert not auth.authenticated(token)
+    token = auth.login(TEST_PASSWORD)
+    assert token is not None
+    auth.logout(token)
+    assert not auth.authenticated(token)
+
+
+def test_different_algorithms_and_markets_have_independent_validation(tmp_path, setup_data):
+    setup_data.update(
+        algorithm="simple-moving-average",
+        broker="Another Broker",
+        trading_pair="BTCUSD",
+        parameters={"fast_window": 5, "slow_window": 20, "volume": "2"},
+    )
+    with client_for(tmp_path / "setups.sqlite3") as client:
+        login(client)
+        saved = client.post("/api/setups", json=setup_data)
+        assert saved.status_code == 201
+        assert saved.json()["setup"]["broker"] == "Another Broker"
+        assert saved.json()["setup"]["parameters"]["fast_window"] == 5
+        setup_data["parameters"]["fast_window"] = 20
+        assert client.post("/api/setups", json=setup_data).status_code == 422
+
+
+def test_daily_open_comparison_setups_are_validated(tmp_path, setup_data):
+    setup_data.update(
+        algorithm="daily-open-comparison",
+        trading_pair="WDO$NBRL",
+        bar_minutes=4,
+        parameters={"entry_time": "09:30", "hard_close_time": "17:28", "volume": "1"},
+    )
+    with client_for(tmp_path / "setups.sqlite3") as client:
+        login(client)
+        response = client.post("/api/setups", json=setup_data)
+        assert response.status_code == 201
+        assert response.json()["setup"]["parameters"]["hard_close_time"] == "17:28:00"
+        setup_data["parameters"]["hard_close_time"] = "09:00"
+        assert client.post("/api/setups", json=setup_data).status_code == 422
+        setup_data["parameters"]["hard_close_time"] = "17:28"
+        setup_data["parameters"]["volume"] = 0
+        assert client.post("/api/setups", json=setup_data).status_code == 422
+        assert client.post("/api/runs").status_code == 503
+
+
+def test_upload_requires_auth_valid_parquet_and_existing_reference(
+    tmp_path, setup_data, monkeypatch
+):
+    path = tmp_path / "setups.sqlite3"
+    with client_for(path) as client:
+        assert client.post("/api/uploads", content=b"data").status_code == 401
+        login(client)
+        assert (
+            client.post(
+                "/api/uploads",
+                content=b"not parquet",
+                headers={"Content-Type": "application/octet-stream"},
+            ).status_code
+            == 422
+        )
+        output = io.BytesIO()
+        pq.write_table(
+            pa.table(
+                {
+                    "DateTime_UTC": ["2025-01-01"],
+                    "open": [1],
+                    "high": [1],
+                    "low": [1],
+                    "close": [1],
+                    "volume": [1],
+                }
+            ),
+            output,
+        )
+        payload = output.getvalue()
+        response = client.post(
+            "/api/uploads", content=payload, headers={"Content-Type": "application/octet-stream"}
+        )
+        assert response.status_code == 201
+        identifier = response.json()["upload_id"]
+        if os.name == "posix":
+            upload_path = tmp_path / "setups_uploads" / (identifier + ".parquet")
+            assert stat.S_IMODE(upload_path.stat().st_mode) & 0o077 == 0
+        setup_data["source"] = {"kind": "upload", "upload_id": identifier}
+        assert client.post("/api/setups", json=setup_data).status_code == 201
+        setup_data["timestamp_column"] = "missing"
+        assert client.post("/api/setups", json=setup_data).status_code == 422
+        setup_data["timestamp_column"] = "DateTime_UTC"
+        setup_data["source"]["upload_id"] = "0" * 32
+        assert client.post("/api/setups", json=setup_data).status_code == 422
+        monkeypatch.setattr("api.uploads.MAX_UPLOAD_BYTES", 10)
+        assert (
+            client.post(
+                "/api/uploads",
+                content=payload,
+                headers={"Content-Type": "application/octet-stream"},
+            ).status_code
+            == 413
+        )
+        assert len(list((tmp_path / "setups_uploads").iterdir())) == 1
+
+
+def test_existing_results_are_browsable_without_modifying_database(tmp_path):
+    database = tmp_path / "results.sqlite3"
+    identifier = uuid4()
+    result = {"id": str(identifier), "metrics": {"trades": 2}}
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE simulation_results (id TEXT, completed_at TEXT, payoff TEXT, metrics_json TEXT, result_json TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO simulation_results VALUES (?, ?, ?, ?, ?)",
+            (str(identifier), "2025-01-01", "5", json.dumps(result["metrics"]), json.dumps(result)),
+        )
+    with client_for(tmp_path / "setups.sqlite3") as client:
+        login(client)
+        response = client.get("/api/results")
+        assert response.status_code == 200
+        assert response.json()["results"][0]["id"] == str(identifier)
+        assert client.get("/api/results/" + str(identifier)).json() == result
+        assert client.get("/api/results/" + str(uuid4())).status_code == 404
+        assert client.get("/api/results?limit=101").status_code == 422
+
+
+def test_existing_legacy_drafts_are_preserved(tmp_path):
+    database = tmp_path / "setups.sqlite3"
+    legacy = {"name": "Previous setup", "source_url": "https://example.com/data.parquet"}
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE backtest_setups (id TEXT PRIMARY KEY, created_at TEXT, setup_json TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO backtest_setups VALUES (?, ?, ?)",
+            (str(uuid4()), "2025-01-01", json.dumps(legacy)),
+        )
+    existing_mode = stat.S_IMODE(database.stat().st_mode)
+    with client_for(database) as client:
+        login(client)
+        assert client.get("/api/setups").json()[0]["setup"] == legacy
+    assert stat.S_IMODE(database.stat().st_mode) == existing_mode

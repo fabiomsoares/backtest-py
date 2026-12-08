@@ -208,6 +208,7 @@ __marimo__/
 
 # Project-specific
 data/local_app.sqlite3*
+data/local_app_uploads/
 # Data files (keep directory structure but ignore data)
 data/raw/*
 !data/raw/.gitkeep

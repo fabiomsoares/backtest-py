@@ -1,6 +1,7 @@
 """SQLite persistence for local setup drafts."""
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,14 +15,18 @@ class SetupStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            descriptor = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
         with sqlite3.connect(str(self.path)) as connection:
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS backtest_setups (
+            connection.execute("""CREATE TABLE IF NOT EXISTS backtest_setups (
                     id TEXT PRIMARY KEY,
                     created_at TEXT NOT NULL,
                     setup_json TEXT NOT NULL
-                )"""
-            )
+                )""")
 
     def save(self, setup: BacktestSetup) -> Dict[str, Any]:
         record = {
@@ -42,7 +47,4 @@ class SetupStore:
                 "SELECT id, created_at, setup_json FROM backtest_setups "
                 "ORDER BY created_at DESC, rowid DESC"
             ).fetchall()
-        return [
-            {"id": row[0], "created_at": row[1], "setup": json.loads(row[2])}
-            for row in rows
-        ]
+        return [{"id": row[0], "created_at": row[1], "setup": json.loads(row[2])} for row in rows]

@@ -1,45 +1,47 @@
 """Validated configuration for the local backtest workspace."""
 
-from datetime import date, time
+import re
+import sys
+from datetime import date
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Dict, Literal, Optional
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from api.catalog import PARAMETERS
 
-class BacktestSetup(BaseModel):
-    """A saved setup, not an executed or validated backtest."""
+if sys.version_info < (3, 9):
+    from backports.zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+else:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class DataSource(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    name: str = Field(min_length=1, max_length=100)
-    algorithm: Literal["consecutive-limit"] = "consecutive-limit"
-    broker: Literal["XP"] = "XP"
-    trading_pair: Literal["WIN$NBRL"] = "WIN$NBRL"
-    source_url: str = Field(min_length=1, max_length=2048)
-    timestamp_column: str = Field(default="DateTime_UTC", min_length=1, max_length=100)
-    bar_minutes: int = Field(default=15, ge=1, le=1440)
-    start_date: date
-    end_date: date
-    timezone: Literal["America/Sao_Paulo"] = "America/Sao_Paulo"
-    opening_time: time
-    closing_time: time
-    hard_close_time: time
-    consecutive_bars: int = Field(ge=1, le=10000)
-    entry_offset: Decimal = Field(ge=0, allow_inf_nan=False)
-    channel_points: Decimal = Field(gt=0, allow_inf_nan=False)
-    risk_reward: Decimal = Field(gt=0, allow_inf_nan=False)
-    volume: Decimal = Field(gt=0, allow_inf_nan=False)
-    initial_balance: Decimal = Field(default=Decimal("100000"), gt=0, allow_inf_nan=False)
-    max_positions: int = Field(ge=1)
-    max_daily_losses: int = Field(ge=1)
-    max_daily_wins: int = Field(ge=1)
+    kind: Literal["url", "upload"]
+    url: Optional[str] = Field(default=None, max_length=2048)
+    upload_id: Optional[str] = None
 
     @model_validator(mode="after")
-    def validate_setup(self) -> "BacktestSetup":
+    def validate_source(self) -> "DataSource":
+        if self.kind == "upload":
+            if (
+                self.url is not None
+                or not self.upload_id
+                or not re.fullmatch(r"[0-9a-f]{32}", self.upload_id)
+            ):
+                raise ValueError("upload source requires a valid upload ID and no URL")
+            return self
+        if not self.url or self.upload_id is not None:
+            raise ValueError("URL source requires a URL and no upload ID")
         try:
-            url = urlsplit(self.source_url)
+            url = urlsplit(self.url)
             port = url.port
         except ValueError as exc:
             raise ValueError("source URL is invalid") from exc
@@ -52,11 +54,36 @@ class BacktestSetup(BaseModel):
             or (port is not None and not 1 <= port <= 65535)
         ):
             raise ValueError("source URL must be HTTPS without credentials or a fragment")
+        return self
+
+
+class BacktestSetup(BaseModel):
+    """A saved setup, not an executed or validated backtest."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=100)
+    algorithm: str = Field(min_length=1, max_length=100)
+    parameters: Dict[str, Any]
+    broker: str = Field(min_length=1, max_length=100)
+    trading_pair: str = Field(min_length=1, max_length=100)
+    source: DataSource
+    timestamp_column: str = Field(default="DateTime_UTC", min_length=1, max_length=100)
+    bar_minutes: int = Field(default=15, ge=1, le=1440)
+    start_date: date
+    end_date: date
+    timezone: str = Field(default="America/Sao_Paulo", min_length=1, max_length=100)
+    initial_balance: Decimal = Field(default=Decimal("100000"), gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_setup(self) -> "BacktestSetup":
+        parameter_model = PARAMETERS.get(self.algorithm)
+        if parameter_model is None:
+            raise ValueError("unknown or untrusted algorithm")
+        self.parameters = parameter_model.model_validate(self.parameters).model_dump(mode="json")
         if self.start_date > self.end_date:
             raise ValueError("start date must not be after end date")
-        times = (self.opening_time, self.closing_time, self.hard_close_time)
-        if any(value.tzinfo is not None for value in times):
-            raise ValueError("session times must not contain timezone offsets")
-        if not self.opening_time < self.closing_time <= self.hard_close_time:
-            raise ValueError("session times must satisfy opening < closing <= hard close")
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("timezone must be a valid IANA timezone") from exc
         return self

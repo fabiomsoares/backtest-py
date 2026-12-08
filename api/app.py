@@ -5,13 +5,20 @@ from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from api.models.schemas import BacktestSetup
+from api.auth import LocalAuth, LoginRateLimitError, SESSION_SECONDS
+from api.catalog import algorithms as algorithm_catalog
+from api.models.schemas import BacktestSetup, LoginRequest
+from api.results import ResultReader
 from api.store import SetupStore
+from api.uploads import UploadStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 EXECUTION_UNAVAILABLE = (
@@ -22,12 +29,23 @@ EXECUTION_UNAVAILABLE = (
 def create_app(database_path: Path) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.auth = LocalAuth(os.environ.get("BACKTEST_APP_PASSWORD", ""))
         app.state.store = SetupStore(database_path)
+        app.state.uploads = UploadStore(database_path.parent / (database_path.stem + "_uploads"))
+        app.state.results = ResultReader(
+            Path(os.environ.get("BACKTEST_RESULTS_DB", "data/backtest_results.sqlite3"))
+        )
         yield
 
     app = FastAPI(
         title="Backtest local workspace", lifespan=lifespan, docs_url=None, redoc_url=None
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_errors(request: Request, exc: RequestValidationError):
+        if request.url.path == "/api/auth/login":
+            return JSONResponse({"detail": "Invalid login request"}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
 
     @app.middleware("http")
     async def local_requests_only(request: Request, call_next):
@@ -36,7 +54,9 @@ def create_app(database_path: Path) -> FastAPI:
             parsed_host = urlsplit("http://" + host)
             hostname = parsed_host.hostname
             _ = parsed_host.port
-            remote_is_loopback = bool(request.client) and ip_address(request.client.host).is_loopback
+            remote_is_loopback = (
+                bool(request.client) and ip_address(request.client.host).is_loopback
+            )
         except ValueError:
             return JSONResponse({"detail": "Local access only"}, status_code=403)
         if (
@@ -52,11 +72,17 @@ def create_app(database_path: Path) -> FastAPI:
         origin = request.headers.get("origin")
         expected_origin = "{}://{}".format(request.url.scheme, host)
         if origin is not None and origin != expected_origin:
-            return JSONResponse({"detail": "Cross-origin requests are not allowed"}, status_code=403)
-        if request.method == "POST" and request.url.path == "/api/setups":
+            return JSONResponse(
+                {"detail": "Cross-origin requests are not allowed"}, status_code=403
+            )
+        if request.method == "POST" and request.url.path in ("/api/setups", "/api/auth/login"):
             content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
                 return JSONResponse({"detail": "JSON content required"}, status_code=415)
+        if request.url.path.startswith("/api/") and request.url.path != "/api/auth/login":
+            token = request.cookies.get("backtest_session", "")
+            if not request.app.state.auth.authenticated(token):
+                return JSONResponse({"detail": "Authentication required"}, status_code=401)
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -65,19 +91,41 @@ def create_app(database_path: Path) -> FastAPI:
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.post("/api/auth/login")
+    def login(credentials: LoginRequest, request: Request):
+        try:
+            token = request.app.state.auth.login(credentials.password)
+        except LoginRateLimitError as exc:
+            raise HTTPException(
+                status_code=429, detail=str(exc), headers={"Retry-After": "60"}
+            ) from exc
+        if token is None:
+            raise HTTPException(status_code=401, detail="Invalid password")
+        response = JSONResponse({"authenticated": True})
+        response.set_cookie(
+            "backtest_session",
+            token,
+            max_age=SESSION_SECONDS,
+            httponly=True,
+            samesite="strict",
+            secure=request.url.scheme == "https",
+        )
+        return response
+
+    @app.get("/api/auth/session")
+    def session():
+        return {"authenticated": True}
+
+    @app.post("/api/auth/logout")
+    def logout(request: Request):
+        request.app.state.auth.logout(request.cookies.get("backtest_session", ""))
+        response = JSONResponse({"authenticated": False})
+        response.delete_cookie("backtest_session", httponly=True, samesite="strict")
+        return response
+
     @app.get("/api/algorithms")
     def algorithms():
-        return [
-            {
-                "id": "consecutive-limit",
-                "name": "Consecutive candle limit",
-                "status": "planned",
-                "description": (
-                    "Limit entries after consecutive up or down candles, with a session "
-                    "window, risk/reward targets and daily limits."
-                ),
-            }
-        ]
+        return algorithm_catalog()
 
     @app.get("/api/setups")
     def list_setups(request: Request):
@@ -85,7 +133,32 @@ def create_app(database_path: Path) -> FastAPI:
 
     @app.post("/api/setups", status_code=201)
     def save_setup(setup: BacktestSetup, request: Request):
+        if setup.source.kind == "upload":
+            identifier = setup.source.upload_id
+            if identifier is None or not request.app.state.uploads.exists(identifier):
+                raise HTTPException(status_code=422, detail="Uploaded data source not found")
+            request.app.state.uploads.check_timestamp(identifier, setup.timestamp_column)
         return request.app.state.store.save(setup)
+
+    @app.post("/api/uploads", status_code=201)
+    async def upload(request: Request):
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/octet-stream":
+            raise HTTPException(status_code=415, detail="Parquet binary content required")
+        return {"upload_id": await request.app.state.uploads.save(request)}
+
+    @app.get("/api/results")
+    def results(request: Request, limit: int = 50, offset: int = 0):
+        if not 1 <= limit <= 100 or not 0 <= offset <= 1000000:
+            raise HTTPException(status_code=422, detail="Invalid pagination")
+        return request.app.state.results.list(limit, offset)
+
+    @app.get("/api/results/{identifier}")
+    def result(identifier: UUID, request: Request):
+        value = request.app.state.results.get(identifier)
+        if value is None:
+            raise HTTPException(status_code=404, detail="Result not found")
+        return value
 
     @app.post("/api/runs")
     def start_run():

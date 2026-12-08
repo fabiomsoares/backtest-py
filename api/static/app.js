@@ -1,13 +1,36 @@
 "use strict";
 
+const loginPane = document.querySelector("#login-pane");
+const workspace = document.querySelector("#workspace");
+const loginForm = document.querySelector("#login-form");
+const loginMessage = document.querySelector("#login-message");
 const form = document.querySelector("#setup-form");
 const message = document.querySelector("#form-message");
 const setupList = document.querySelector("#setups");
+const resultList = document.querySelector("#results");
+const algorithmSelect = form.elements.algorithm;
+const sourceSelect = form.elements.source_kind;
+const moreResults = document.querySelector("#more-results");
+let catalog = [];
+let uploadedFile = null;
+let uploadedId = null;
+let resultOffset = 0;
+
+function showLogin() {
+  workspace.hidden = true;
+  loginPane.hidden = false;
+  setupList.replaceChildren();
+  resultList.replaceChildren();
+  catalog = [];
+  uploadedFile = null;
+  uploadedId = null;
+}
 
 async function request(path, options) {
   const response = await fetch(path, options);
   const body = await response.json();
   if (!response.ok) {
+    if (response.status === 401 && path !== "/api/auth/login") showLogin();
     const detail = Array.isArray(body.detail)
       ? body.detail.map(item => item.msg).join("; ")
       : body.detail;
@@ -16,17 +39,62 @@ async function request(path, options) {
   return body;
 }
 
-async function loadAlgorithm() {
+async function showWorkspace() {
+  loginPane.hidden = true;
+  workspace.hidden = false;
+  loginMessage.textContent = "";
+  resultOffset = 0;
+  await Promise.all([loadAlgorithms(), loadSetups(), loadResults(true)]);
+}
+
+function renderParameters() {
+  const current = catalog.find(item => item.id === algorithmSelect.value);
+  const container = document.querySelector("#parameters");
+  container.replaceChildren();
+  if (!current) return;
+  const schema = current.parameters;
+  for (const [name, property] of Object.entries(schema.properties)) {
+    const label = document.createElement("label");
+    label.textContent = property.title || name.replaceAll("_", " ");
+    const input = document.createElement("input");
+    input.name = `parameter_${name}`;
+    input.dataset.parameter = name;
+    const choices = property.anyOf || [property];
+    if (choices.some(choice => choice.format === "time")) {
+      input.type = "time";
+      input.step = "1";
+    } else if (choices.some(choice => choice.type === "integer" || choice.type === "number")) {
+      input.type = "number";
+      input.step = choices.some(choice => choice.type === "integer") ? "1" : "any";
+      if (property.minimum !== undefined) input.min = String(property.minimum);
+    } else {
+      input.type = "text";
+    }
+    if (property.default !== undefined && property.default !== null) input.value = String(property.default);
+    input.required = (schema.required || []).includes(name);
+    label.append(input);
+    container.append(label);
+  }
+}
+
+async function loadAlgorithms() {
   const container = document.querySelector("#algorithm");
   try {
-    const algorithms = await request("/api/algorithms");
-    const title = document.createElement("strong");
-    title.textContent = `${algorithms[0].name} — planned`;
-    const description = document.createElement("p");
-    description.textContent = algorithms[0].description;
-    container.replaceChildren(title, description);
+    catalog = await request("/api/algorithms");
+    container.replaceChildren();
+    algorithmSelect.replaceChildren();
+    for (const algorithm of catalog) {
+      const item = document.createElement("p");
+      item.textContent = `${algorithm.name} — ${algorithm.status}`;
+      container.append(item);
+      const option = document.createElement("option");
+      option.value = algorithm.id;
+      option.textContent = `${algorithm.name} (${algorithm.status})`;
+      algorithmSelect.append(option);
+    }
+    renderParameters();
   } catch (error) {
-    container.textContent = `Unable to load algorithm: ${error.message}`;
+    container.textContent = `Unable to load algorithms: ${error.message}`;
     container.classList.add("error");
   }
 }
@@ -44,19 +112,9 @@ async function loadSetups() {
       card.className = "setup";
       const name = document.createElement("summary");
       name.textContent = record.setup.name;
-      const dates = document.createElement("p");
-      dates.textContent = `${record.setup.start_date} to ${record.setup.end_date}`;
-      const source = document.createElement("p");
-      source.textContent = record.setup.source_url;
-      const market = document.createElement("p");
-      market.textContent = `${record.setup.broker} · ${record.setup.trading_pair} · ${record.setup.bar_minutes} minutes · ${record.setup.timestamp_column}`;
-      const session = document.createElement("p");
-      session.textContent = `${record.setup.opening_time}–${record.setup.closing_time}, hard close ${record.setup.hard_close_time} (${record.setup.timezone})`;
-      const parameters = document.createElement("p");
-      parameters.textContent = `Bars: ${record.setup.consecutive_bars}; offset: ${record.setup.entry_offset}; channel: ${record.setup.channel_points}; reward/risk: ${record.setup.risk_reward}; volume: ${record.setup.volume}; initial balance: ${record.setup.initial_balance} BRL.`;
-      const limits = document.createElement("p");
-      limits.textContent = `Maximum positions and orders: ${record.setup.max_positions}; daily losses: ${record.setup.max_daily_losses}; daily wins: ${record.setup.max_daily_wins}.`;
-      card.append(name, dates, source, market, session, parameters, limits);
+      const detail = document.createElement("pre");
+      detail.textContent = JSON.stringify(record.setup, null, 2);
+      card.append(name, detail);
       setupList.append(card);
     }
   } catch (error) {
@@ -64,6 +122,95 @@ async function loadSetups() {
     setupList.classList.add("error");
   }
 }
+
+async function loadResults(reset) {
+  if (reset) {
+    resultOffset = 0;
+    resultList.replaceChildren();
+  }
+  moreResults.disabled = true;
+  try {
+    const page = await request(`/api/results?limit=50&offset=${resultOffset}`);
+    if (!page.results.length && resultOffset === 0) resultList.textContent = "No saved results yet.";
+    for (const result of page.results) {
+      const card = document.createElement("details");
+      card.className = "setup";
+      const title = document.createElement("summary");
+      title.textContent = `${result.completed_at} · Payoff: ${result.payoff}`;
+      const detail = document.createElement("pre");
+      detail.textContent = JSON.stringify(result.metrics, null, 2);
+      const view = document.createElement("button");
+      view.type = "button";
+      view.textContent = "Load full result";
+      view.addEventListener("click", async () => {
+        view.disabled = true;
+        try {
+          detail.textContent = JSON.stringify(await request(`/api/results/${encodeURIComponent(result.id)}`), null, 2);
+        } catch (error) {
+          detail.textContent = `Unable to load result: ${error.message}`;
+          view.disabled = false;
+        }
+      });
+      card.append(title, detail, view);
+      resultList.append(card);
+    }
+    resultOffset += page.results.length;
+    moreResults.hidden = !page.has_more;
+  } catch (error) {
+    const problem = document.createElement("p");
+    problem.className = "error";
+    problem.textContent = `Unable to load results: ${error.message}`;
+    resultList.append(problem);
+  } finally {
+    moreResults.disabled = false;
+  }
+}
+
+function updateSource() {
+  const isUpload = sourceSelect.value === "upload";
+  document.querySelector("#url-field").hidden = isUpload;
+  document.querySelector("#upload-field").hidden = !isUpload;
+  form.elements.source_url.disabled = isUpload;
+  form.elements.source_url.required = !isUpload;
+  form.elements.source_file.disabled = !isUpload;
+  form.elements.source_file.required = isUpload;
+}
+
+loginForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = loginForm.querySelector('button[type="submit"]');
+  button.disabled = true;
+  loginMessage.textContent = "Signing in…";
+  try {
+    await request("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: loginForm.elements.password.value }),
+    });
+    await showWorkspace();
+  } catch (error) {
+    loginMessage.textContent = `Unable to sign in: ${error.message}`;
+    loginMessage.classList.add("error");
+  } finally {
+    loginForm.elements.password.value = "";
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#logout").addEventListener("click", async () => {
+  try {
+    await request("/api/auth/logout", { method: "POST" });
+    showLogin();
+  } catch (error) {
+    message.textContent = `Unable to sign out: ${error.message}`;
+    message.classList.add("error");
+  }
+});
+
+algorithmSelect.addEventListener("change", renderParameters);
+sourceSelect.addEventListener("change", updateSource);
+form.elements.source_file.addEventListener("change", () => { uploadedFile = null; uploadedId = null; });
+moreResults.addEventListener("click", () => loadResults(false));
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
@@ -73,6 +220,29 @@ form.addEventListener("submit", async event => {
   message.classList.remove("error");
   try {
     const setup = Object.fromEntries(new FormData(form).entries());
+    setup.parameters = {};
+    for (const input of document.querySelectorAll("#parameters input")) {
+      if (input.value !== "") setup.parameters[input.dataset.parameter] = input.value;
+      delete setup[input.name];
+    }
+    if (sourceSelect.value === "upload") {
+      const file = form.elements.source_file.files[0];
+      if (file !== uploadedFile) {
+        const upload = await request("/api/uploads", {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: file,
+        });
+        uploadedFile = file;
+        uploadedId = upload.upload_id;
+      }
+      setup.source = { kind: "upload", upload_id: uploadedId };
+    } else {
+      setup.source = { kind: "url", url: setup.source_url };
+    }
+    delete setup.source_url;
+    delete setup.source_file;
+    delete setup.source_kind;
     await request("/api/setups", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -88,5 +258,11 @@ form.addEventListener("submit", async event => {
   }
 });
 
-loadAlgorithm();
-loadSetups();
+updateSource();
+request("/api/auth/session").then(showWorkspace).catch(error => {
+  showLogin();
+  if (error.message !== "Authentication required") {
+    loginMessage.textContent = `Unable to contact the workspace: ${error.message}`;
+    loginMessage.classList.add("error");
+  }
+});

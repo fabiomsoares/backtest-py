@@ -124,22 +124,42 @@ look-ahead bias.
 
 ### Local setup workspace
 
-Install the optional API dependencies, then run the local workspace:
+Install the optional API dependencies, then set a password and run the local
+workspace. The following password prompt is for Bash; enter at least 12
+characters. Do not put the password in the command line or source code.
 
 ```bash
 python -m pip install -e '.[api]'
+read -rs -p 'Workspace password: ' BACKTEST_APP_PASSWORD; echo
+export BACKTEST_APP_PASSWORD
 python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
+unset BACKTEST_APP_PASSWORD
 ```
 
-Open `http://127.0.0.1:8000` to view the planned consecutive-candle algorithm
-and save XP WIN$N setups. Drafts are stored in `data/local_app.sqlite3`;
-`BACKTEST_APP_DB` overrides this path. Parquet URLs are saved but not fetched.
+Open `http://127.0.0.1:8000` to sign in, browse the trusted algorithm catalogue,
+save setups for a named broker and pair, and view existing simulation results.
+Drafts are stored in `data/local_app.sqlite3`; `BACKTEST_APP_DB` overrides this
+path. Existing results are read from `data/backtest_results.sqlite3`, or from
+the path configured with `BACKTEST_RESULTS_DB`.
+
+HTTPS Parquet URLs are saved but not fetched. Local Parquet uploads are limited
+to 100 MiB and stored beside the setup database. Their schema must include
+OHLC, `volume`, and the selected timestamp column; data values and timestamps
+are not yet validated for simulation. URLs and drafts are stored in plaintext,
+so do not put credentials in their query strings. Broker names and pairs are
+identifiers, not configured trading rules.
+New setup databases and uploads use private file permissions on POSIX systems;
+existing files keep their current permissions.
+
+The password comes from the environment, is not saved by the application, and
+sessions expire after eight hours or on restart. This is a single-user,
+local-only service; do not expose it to a network. Remote deployment needs
+stronger authentication and transport security, an access-controlled URL
+downloader, and durable job handling. Uploaded Python code is not accepted;
+a declarative trading language has not been implemented.
+
 Backtest execution, background jobs and notifications are not yet available:
 the API returns 503 for execution and the UI disables the run button.
-
-This workspace has no authentication and is intended only for the local
-machine; do not expose it to a network. Before remote deployment it needs
-authentication, an access-controlled URL downloader, and durable job handling.
 
 To run the API and browser tests:
 
