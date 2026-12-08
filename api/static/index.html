@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Backtest workspace</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="shell">
+      <p class="eyebrow">LOCAL WORKSPACE</p>
+      <h1>Backtest workspace</h1>
+      <p>Prepare strategies for XP WIN$N with your own market data.</p>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="notice" role="status">
+      <strong>Execution is not available yet.</strong>
+      <span>The causal engine and this algorithm are still being implemented. Setups are saved locally; no backtests are run.</span>
+    </section>
+    <div class="layout">
+      <section class="panel">
+        <h2>Algorithm</h2>
+        <div id="algorithm" aria-live="polite">Loading algorithm…</div>
+        <h2>Create a setup</h2>
+        <p>Dates are inclusive. Prices and offsets are in WIN index points.</p>
+        <form id="setup-form">
+          <label>Setup name <input name="name" required maxlength="100" placeholder="WIN morning setup"></label>
+          <fieldset>
+            <legend>Market data</legend>
+            <label>HTTPS Parquet URL <input name="source_url" type="url" required placeholder="https://example.com/data.parquet"></label>
+            <div class="grid">
+              <label>Timestamp column <input name="timestamp_column" value="DateTime_UTC" required></label>
+              <label>Bar duration (minutes) <input name="bar_minutes" type="number" value="15" min="1" max="1440" step="1" required></label>
+              <label>Start date <input name="start_date" type="date" required></label>
+              <label>End date <input name="end_date" type="date" required></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Session — America/Sao_Paulo</legend>
+            <div class="grid">
+              <label>Opening time <input name="opening_time" type="time" value="09:30" required></label>
+              <label>Last-entry time <input name="closing_time" type="time" value="17:00" required></label>
+              <label>Hard-close time <input name="hard_close_time" type="time" value="17:30" required></label>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Strategy parameters</legend>
+            <div class="grid">
+              <label>Consecutive bars <input name="consecutive_bars" type="number" min="1" max="10000" step="1" value="2" required></label>
+              <label>Entry offset (points) <input name="entry_offset" type="number" min="0" step="any" value="5" required></label>
+              <label>Base channel (points) <input name="channel_points" type="number" min="0.000001" step="any" value="200" required></label>
+              <label>Reward / risk <input name="risk_reward" type="number" min="0.000001" step="any" value="2" required></label>
+              <label>Volume (contracts) <input name="volume" type="number" min="0.000001" step="any" value="1" required></label>
+              <label>Initial balance (BRL) <input name="initial_balance" type="number" min="0.01" step="any" value="100000" required></label>
+              <label>Maximum positions and orders <input name="max_positions" type="number" min="1" step="1" required></label>
+              <label>Maximum daily losses <input name="max_daily_losses" type="number" min="1" step="1" required></label>
+              <label>Maximum daily wins <input name="max_daily_wins" type="number" min="1" step="1" required></label>
+            </div>
+          </fieldset>
+          <div class="actions">
+            <button type="submit">Save setup</button>
+            <button type="button" disabled title="Execution is not available yet">Run backtest</button>
+          </div>
+          <p id="form-message" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+      <aside class="panel">
+        <h2>Saved setups</h2>
+        <p>Stored in this local workspace.</p>
+        <div id="setups" aria-live="polite">Loading setups…</div>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

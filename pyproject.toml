@@ -26,6 +26,16 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
 ]
 
+[project.optional-dependencies]
+api = ["fastapi>=0.115.13,<1", "pydantic>=2.7,<3", "uvicorn>=0.22,<1"]
+test-api = ["httpx>=0.27,<1"]
+test-ui = ["playwright>=1.40,<2"]
+cli = ["click>=8.0.0", "rich>=10.0.0"]
+dev = ["pytest>=6.2.0", "black>=21.0", "flake8>=3.9.0", "mypy>=0.910", "pytest-cov>=2.12.0"]
+
+[tool.setuptools.package-data]
+api = ["static/*"]
+
 [project.urls]
 Homepage = "https://github.com/fabiomsoares/backtest-py"
 Repository = "https://github.com/fabiomsoares/backtest-py"

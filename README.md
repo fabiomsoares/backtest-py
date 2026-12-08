@@ -122,6 +122,36 @@ actions currently execute at the current bar's close, and bar timestamps denote
 the start of the bar. Do not treat its results as proof of absence of
 look-ahead bias.
 
+### Local setup workspace
+
+Install the optional API dependencies, then run the local workspace:
+
+```bash
+python -m pip install -e '.[api]'
+python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000` to view the planned consecutive-candle algorithm
+and save XP WIN$N setups. Drafts are stored in `data/local_app.sqlite3`;
+`BACKTEST_APP_DB` overrides this path. Parquet URLs are saved but not fetched.
+Backtest execution, background jobs and notifications are not yet available:
+the API returns 503 for execution and the UI disables the run button.
+
+This workspace has no authentication and is intended only for the local
+machine; do not expose it to a network. Before remote deployment it needs
+authentication, an access-controlled URL downloader, and durable job handling.
+
+To run the API and browser tests:
+
+```bash
+python -m pip install -e '.[api,test-api,test-ui]' pytest
+python -m playwright install chromium
+python -m pytest tests/test_api
+```
+
+Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use an existing compatible Chromium
+executable instead of installing Playwright's browser.
+
 The engine supports:
 
 - `NETTING` (one signed position per account/broker/pair) and `HEDGING`

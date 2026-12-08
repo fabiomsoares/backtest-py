@@ -1,64 +1,62 @@
-"""Pydantic schemas for API request/response models."""
+"""Validated configuration for the local backtest workspace."""
 
-# TODO: Implement Pydantic models
-# from pydantic import BaseModel, Field
-# from typing import Optional, Dict, Any
-# from datetime import datetime
-# 
-# class BacktestRequest(BaseModel):
-#     """Request schema for running a backtest."""
-#     
-#     strategy_name: str = Field(..., description="Name of the strategy to use")
-#     symbol: str = Field(..., description="Trading symbol")
-#     start_date: str = Field(..., description="Start date (YYYY-MM-DD)")
-#     end_date: str = Field(..., description="End date (YYYY-MM-DD)")
-#     initial_capital: float = Field(100000.0, description="Initial capital")
-#     commission: float = Field(0.0, description="Commission per trade")
-#     strategy_params: Optional[Dict[str, Any]] = Field(None, description="Strategy parameters")
-#     
-#     class Config:
-#         schema_extra = {
-#             "example": {
-#                 "strategy_name": "MovingAverageStrategy",
-#                 "symbol": "AAPL",
-#                 "start_date": "2020-01-01",
-#                 "end_date": "2021-12-31",
-#                 "initial_capital": 100000.0,
-#                 "commission": 0.001,
-#                 "strategy_params": {
-#                     "fast_window": 20,
-#                     "slow_window": 50
-#                 }
-#             }
-#         }
-# 
-# 
-# class BacktestResponse(BaseModel):
-#     """Response schema for backtest results."""
-#     
-#     backtest_id: str = Field(..., description="Unique backtest identifier")
-#     status: str = Field(..., description="Backtest status")
-#     metrics: Dict[str, Any] = Field(..., description="Performance metrics")
-#     created_at: datetime = Field(..., description="Creation timestamp")
-#     
-#     class Config:
-#         schema_extra = {
-#             "example": {
-#                 "backtest_id": "bt_123456",
-#                 "status": "completed",
-#                 "metrics": {
-#                     "total_return": 15.5,
-#                     "sharpe_ratio": 1.8,
-#                     "max_drawdown": -8.2
-#                 },
-#                 "created_at": "2023-01-01T12:00:00"
-#             }
-#         }
-# 
-# 
-# class StrategyInfo(BaseModel):
-#     """Schema for strategy information."""
-#     
-#     name: str = Field(..., description="Strategy name")
-#     description: str = Field(..., description="Strategy description")
-#     parameters: Dict[str, Any] = Field(..., description="Required parameters")
+from datetime import date, time
+from decimal import Decimal
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class BacktestSetup(BaseModel):
+    """A saved setup, not an executed or validated backtest."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=100)
+    algorithm: Literal["consecutive-limit"] = "consecutive-limit"
+    broker: Literal["XP"] = "XP"
+    trading_pair: Literal["WIN$NBRL"] = "WIN$NBRL"
+    source_url: str = Field(min_length=1, max_length=2048)
+    timestamp_column: str = Field(default="DateTime_UTC", min_length=1, max_length=100)
+    bar_minutes: int = Field(default=15, ge=1, le=1440)
+    start_date: date
+    end_date: date
+    timezone: Literal["America/Sao_Paulo"] = "America/Sao_Paulo"
+    opening_time: time
+    closing_time: time
+    hard_close_time: time
+    consecutive_bars: int = Field(ge=1, le=10000)
+    entry_offset: Decimal = Field(ge=0, allow_inf_nan=False)
+    channel_points: Decimal = Field(gt=0, allow_inf_nan=False)
+    risk_reward: Decimal = Field(gt=0, allow_inf_nan=False)
+    volume: Decimal = Field(gt=0, allow_inf_nan=False)
+    initial_balance: Decimal = Field(default=Decimal("100000"), gt=0, allow_inf_nan=False)
+    max_positions: int = Field(ge=1)
+    max_daily_losses: int = Field(ge=1)
+    max_daily_wins: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def validate_setup(self) -> "BacktestSetup":
+        try:
+            url = urlsplit(self.source_url)
+            port = url.port
+        except ValueError as exc:
+            raise ValueError("source URL is invalid") from exc
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username is not None
+            or url.password is not None
+            or url.fragment
+            or (port is not None and not 1 <= port <= 65535)
+        ):
+            raise ValueError("source URL must be HTTPS without credentials or a fragment")
+        if self.start_date > self.end_date:
+            raise ValueError("start date must not be after end date")
+        times = (self.opening_time, self.closing_time, self.hard_close_time)
+        if any(value.tzinfo is not None for value in times):
+            raise ValueError("session times must not contain timezone offsets")
+        if not self.opening_time < self.closing_time <= self.hard_close_time:
+            raise ValueError("session times must satisfy opening < closing <= hard close")
+        return self
