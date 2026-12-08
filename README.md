@@ -108,11 +108,19 @@ backtest-py/
 
 ## Multi-Algorithm Simulation Engine
 
-`SimulationEngine` is the causal engine for multiple broker accounts, trading
-pairs, and algorithm bindings. Algorithms receive only the current bar and bars
-already processed by the engine, so a strategy cannot accidentally read future
-rows. A `SimulationContext` is the immutable baseline; a `SimulationRun` selects
-one algorithm setup for that baseline.
+`SimulationEngine` supports multiple broker accounts, trading pairs, and
+algorithm bindings. A `SimulationContext` provides the baseline data and
+configuration; a `SimulationRun` selects one algorithm setup.
+
+`Algorithm.on_start` receives an `AlgorithmStartState` with configuration and
+initial balance, but no market bars. Implementations that previously accessed
+`current_bar` or `history` in `on_start` must move that logic to `on_bar`.
+
+**Timing limitation:** this engine does not yet implement the requested
+next-bar-open execution or a complete multi-timeframe causal clock. Market
+actions currently execute at the current bar's close, and bar timestamps denote
+the start of the bar. Do not treat its results as proof of absence of
+look-ahead bias.
 
 The engine supports:
 

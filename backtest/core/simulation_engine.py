@@ -12,6 +12,7 @@ from backtest.models.market_data import BarData
 from backtest.models.simulation import (
     ActionType,
     AlgorithmBinding,
+    AlgorithmStartState,
     AlgorithmState,
     BalanceSnapshot,
     PendingOrderSnapshot,
@@ -194,11 +195,15 @@ class SimulationEngine:
 
     def _initialize_algorithms(self) -> None:
         for binding in self._active_bindings:
-            first_bar = min(
-                self.context.market_data[(binding.broker_id, binding.pair_code)],
-                key=lambda bar: bar.timestamp,
+            parameters: Dict[str, Any] = dict(binding.parameter_values)
+            parameters["binding_id"] = binding.id
+            state = AlgorithmStartState(
+                broker_id=binding.broker_id,
+                pair=self._require_pair(binding.pair_code),
+                account=self._require_account(binding.account_id).configuration.account,
+                balance=self._balance_snapshot(binding.account_id),
+                parameters=parameters,
             )
-            state = self._algorithm_state(binding, first_bar)
             binding.algorithm.on_start(state)
 
     def _algorithm_state(self, binding: AlgorithmBinding, bar: BarData) -> AlgorithmState:

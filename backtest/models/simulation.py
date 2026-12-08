@@ -128,6 +128,17 @@ class BalanceSnapshot:
 
 
 @dataclass(frozen=True)
+class AlgorithmStartState:
+    """Configuration and account state available before market data is processed."""
+
+    broker_id: UUID
+    pair: TradingPair
+    account: Account
+    balance: BalanceSnapshot
+    parameters: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
 class AlgorithmState:
     """The deliberately historical view supplied to an algorithm."""
 
@@ -149,7 +160,7 @@ class Algorithm:
 
     name = "Algorithm"
 
-    def on_start(self, state: AlgorithmState) -> None:
+    def on_start(self, state: AlgorithmStartState) -> None:
         """Initialize or reset algorithm state before a run."""
 
     def on_bar(self, state: AlgorithmState) -> Iterable[TradingAction]:

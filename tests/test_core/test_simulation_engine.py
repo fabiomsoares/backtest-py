@@ -10,6 +10,7 @@ import pytest
 from backtest import (
     Algorithm,
     AlgorithmBinding,
+    AlgorithmStartState,
     AlgorithmState,
     Parameter,
     PositionMode,
@@ -149,6 +150,39 @@ def test_engine_is_causal_and_applies_close_fee_and_tax() -> None:
     assert result.trades[0]["close_fees"] == "0.50"
     assert Decimal(result.trades[0]["withholding_tax"]) == Decimal("0.015")
     assert not result.stopped_early
+
+
+def test_algorithm_initialization_does_not_expose_first_or_future_bars() -> None:
+    class ObserveInitialization(Algorithm):
+        def __init__(self) -> None:
+            self.starts = []
+
+        def on_start(self, state: AlgorithmStartState) -> None:
+            self.starts.append(state)
+
+    context = make_context()
+    algorithm = ObserveInitialization()
+    context.bindings = [replace(context.bindings[0], algorithm=algorithm)]
+    engine = SimulationEngine(context)
+    engine.run()
+
+    key = next(iter(context.market_data))
+    context.market_data = {key: make_bars(["200", "210", "220"])}
+    engine.run()
+
+    assert len(algorithm.starts) == 2
+    for state in algorithm.starts:
+        assert isinstance(state, AlgorithmStartState)
+        assert state.account.id == context.accounts[0].account_id
+        assert state.broker_id == context.bindings[0].broker_id
+        assert state.pair == context.trading_pairs[0]
+        assert state.balance.cash == Decimal("1000")
+        assert state.parameters["binding_id"] == context.bindings[0].id
+        assert not hasattr(state, "current_bar")
+        assert not hasattr(state, "history")
+        assert not hasattr(state, "market_history")
+        assert not hasattr(state, "timestamp")
+    assert algorithm.starts[0] == algorithm.starts[1]
 
 
 def test_netting_merges_opposite_actions_and_hedging_keeps_them_separate() -> None:
