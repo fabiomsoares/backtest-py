@@ -35,7 +35,7 @@ class TwoCandleParameters(Parameters):
 class OneBarMomentumParameters(Parameters):
     """Buy after an up bar and close after the following bar completes.
 
-    Both market actions require next-open execution, which is not available yet.
+    Market actions execute at the next available bar open.
     """
 
     volume: Decimal = Field(default=Decimal("1"), gt=0, allow_inf_nan=False, title="Volume")
@@ -108,6 +108,7 @@ def algorithms():
             "id": identifier,
             "name": DETAILS[identifier][0],
             "status": DETAILS[identifier][1],
+            "executable": identifier == "one-bar-momentum",
             "parameters": parameter_model.model_json_schema(),
         }
         for identifier, parameter_model in PARAMETERS.items()

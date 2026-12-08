@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 import stat
+import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -80,9 +82,9 @@ def test_setup_persists_across_application_restarts(tmp_path, setup_data):
     with client_for(path) as client:
         login(client)
         assert client.get("/api/setups").json() == [saved]
-        response = client.post("/api/runs")
-        assert response.status_code == 503
-        assert "unavailable" in response.json()["detail"]
+        response = client.post("/api/runs", json={"setup_id": saved["id"]})
+        assert response.status_code == 422
+        assert "Only one-bar momentum" in response.json()["detail"]
 
 
 @pytest.mark.parametrize(
@@ -240,7 +242,7 @@ def test_daily_open_comparison_setups_are_validated(tmp_path, setup_data):
         setup_data["initial_balance"] = "-1"
         assert client.post("/api/setups", json=setup_data).status_code == 422
         assert len(client.get("/api/setups").json()) == 1
-        assert client.post("/api/runs").status_code == 503
+        assert client.post("/api/runs", json={"setup_id": response.json()["id"]}).status_code == 422
 
 
 def test_optimization_drafts_validate_ranges_and_persist(tmp_path, setup_data):
@@ -429,6 +431,174 @@ def test_upload_requires_auth_valid_parquet_and_existing_reference(
             == 413
         )
         assert len(list((tmp_path / "setups_uploads").iterdir())) == 1
+
+
+def test_causal_run_is_persisted_with_setup_rules_tax_and_equity(tmp_path, setup_data):
+    database = tmp_path / "setups.sqlite3"
+    rules = {
+        "broker": "XP",
+        "trading_pair": "WIN",
+        "currency": "BRL",
+        "tick_size": "5",
+        "tick_value": "1",
+        "margin_per_contract": "155",
+        "round_trip_fee_per_contract": "0.50",
+        "daily_withholding_percent": "1",
+        "monthly_tax_percent": "20",
+        "carry_monthly_losses": True,
+        "carry_unused_withholding": True,
+        "tax_settlement": "local_period_end",
+        "partial_month_settlement": "pending",
+        "tax_rounding": "half_up",
+        "currency_places": 2,
+    }
+    buffer = io.BytesIO()
+    pq.write_table(
+        pa.table(
+            {
+                "DateTime_UTC": [
+                    datetime(2025, 1, 31, 23, minute, tzinfo=timezone.utc)
+                    for minute in (55, 58, 59)
+                ],
+                "open": [100, 120, 140],
+                "high": [110, 130, 150],
+                "low": [100, 120, 140],
+                "close": [110, 130, 150],
+                "volume": [1, 1, 1],
+            }
+        ),
+        buffer,
+    )
+    with client_for(database) as client:
+        login(client)
+        upload = client.post(
+            "/api/uploads",
+            content=buffer.getvalue(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        setup_data.update(
+            algorithm="one-bar-momentum",
+            trading_pair="WIN",
+            parameters={"volume": "1"},
+            source={"kind": "upload", "upload_id": upload.json()["upload_id"]},
+            bar_minutes=1,
+            timezone="UTC",
+            start_date="2025-01-31",
+            end_date="2025-01-31",
+            initial_balance="0",
+            allow_negative_balance=True,
+        )
+        setup_id = client.post("/api/setups", json=setup_data).json()["id"]
+        assert client.post("/api/runs", json={"setup_id": setup_id}).status_code == 422
+        incomplete = {
+            key: value
+            for key, value in rules.items()
+            if key
+            not in {"tax_settlement", "partial_month_settlement", "tax_rounding", "currency_places"}
+        }
+        assert client.post("/api/trading-rules", json=incomplete).status_code == 200
+        assert client.post("/api/runs", json={"setup_id": setup_id}).status_code == 422
+        assert client.post("/api/trading-rules", json=rules).status_code == 200
+        response = client.post("/api/runs", json={"setup_id": setup_id})
+        assert response.status_code == 202
+        identifier = response.json()["id"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            record = client.get("/api/runs/" + identifier).json()
+            if record["status"] not in ("queued", "running"):
+                break
+            time.sleep(0.01)
+        assert record["status"] == "completed", record
+        result = record["result"]
+        assert result["payoff"] == "2.80"
+        assert result["trades"][0]["entry_price"] == "120"
+        assert result["trades"][0]["exit_price"] == "140"
+        assert result["balance_history"][-1]["equity"] == "2.80"
+        assert result["tax_settlements"][0]["withholding"] == "0.04"
+        assert result["tax_settlements"][1]["cash_due"] == "0.66"
+        assert len(result["source_sha256"]) == 64
+        assert result["order_history"][-1]["status"] == "pending"
+    with client_for(database) as client:
+        login(client)
+        assert client.get("/api/runs/" + identifier).json() == record
+        assert client.get("/api/runs").json()["runs"][0]["id"] == identifier
+
+
+def test_run_rejects_private_data_url_and_reports_failure(tmp_path, setup_data):
+    with client_for(tmp_path / "db.sqlite3") as client:
+        login(client)
+        rules = {
+            "broker": "XP",
+            "trading_pair": "WIN",
+            "currency": "BRL",
+            "tick_size": "5",
+            "tick_value": "1",
+            "margin_per_contract": "155",
+            "round_trip_fee_per_contract": "0.5",
+            "daily_withholding_percent": "1",
+            "monthly_tax_percent": "20",
+            "carry_monthly_losses": True,
+            "carry_unused_withholding": True,
+            "tax_settlement": "local_period_end",
+            "partial_month_settlement": "pending",
+            "tax_rounding": "half_up",
+            "currency_places": 2,
+        }
+        client.post("/api/trading-rules", json=rules)
+        setup_data.update(
+            algorithm="one-bar-momentum",
+            trading_pair="WIN",
+            parameters={},
+            source={"kind": "url", "url": "https://127.0.0.1/data"},
+        )
+        setup_id = client.post("/api/setups", json=setup_data).json()["id"]
+        run_id = client.post("/api/runs", json={"setup_id": setup_id}).json()["id"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            record = client.get("/api/runs/" + run_id).json()
+            if record["status"] == "failed":
+                break
+            time.sleep(0.01)
+        assert record["status"] == "failed"
+        assert "public addresses" in record["error"]
+        assert record["result"] is None
+
+
+def test_active_runner_locks_database_and_stale_jobs_are_interrupted(tmp_path):
+    database = tmp_path / "db.sqlite3"
+    with client_for(database):
+        with pytest.raises(RuntimeError, match="Another workspace"):
+            with client_for(database):
+                pass
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO workspace_runs (id, created_at, updated_at, status, setup_json, rules_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (str(uuid4()), "2025-01-01", "2025-01-01", "running", "{}", "{}"),
+        )
+    with client_for(database) as client:
+        login(client)
+        run = client.get("/api/runs").json()["runs"][0]
+        assert run["status"] == "interrupted"
+        assert "start a new run" in run["error"]
+
+
+def test_workspace_runs_are_paginated(tmp_path):
+    database = tmp_path / "db.sqlite3"
+    with client_for(database) as client:
+        login(client)
+        with sqlite3.connect(database) as connection:
+            for index in range(3):
+                connection.execute(
+                    "INSERT INTO workspace_runs (id, created_at, updated_at, status, setup_json, rules_json) "
+                    "VALUES (?, ?, ?, 'completed', '{}', '{}')",
+                    (str(uuid4()), "2025-01-0{}".format(index + 1), "2025-01-01"),
+                )
+        first = client.get("/api/runs?limit=2").json()
+        second = client.get("/api/runs?limit=2&offset=2").json()
+        assert len(first["runs"]) == 2 and first["has_more"]
+        assert len(second["runs"]) == 1 and not second["has_more"]
+        assert client.get("/api/runs?limit=0").status_code == 422
 
 
 def test_existing_results_are_browsable_without_modifying_database(tmp_path):

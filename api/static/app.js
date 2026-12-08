@@ -8,6 +8,7 @@ const form = document.querySelector("#setup-form");
 const message = document.querySelector("#form-message");
 const setupList = document.querySelector("#setups");
 const resultList = document.querySelector("#results");
+const runList = document.querySelector("#runs");
 const optimizationForm = document.querySelector("#optimization-form");
 const optimizationMessage = document.querySelector("#optimization-message");
 const optimizationList = document.querySelector("#optimizations");
@@ -17,17 +18,23 @@ const rulesList = document.querySelector("#trading-rules");
 const algorithmSelect = form.elements.algorithm;
 const sourceSelect = form.elements.source_kind;
 const moreResults = document.querySelector("#more-results");
+const moreRuns = document.querySelector("#more-runs");
 let catalog = [];
 let savedSetups = [];
 let uploadedFile = null;
 let uploadedId = null;
 let resultOffset = 0;
+let runTimer = null;
+let runOffset = 0;
+let activeRuns = false;
 
 function showLogin() {
   workspace.hidden = true;
   loginPane.hidden = false;
   setupList.replaceChildren();
   resultList.replaceChildren();
+  runList.replaceChildren();
+  clearTimeout(runTimer);
   rulesList.replaceChildren();
   optimizationList.replaceChildren();
   catalog = [];
@@ -54,7 +61,7 @@ async function showWorkspace() {
   workspace.hidden = false;
   loginMessage.textContent = "";
   resultOffset = 0;
-  await Promise.all([loadAlgorithms(), loadSetups(), loadTradingRules(), loadOptimizations(), loadResults(true)]);
+  await Promise.all([loadAlgorithms(), loadSetups(), loadTradingRules(), loadOptimizations(), loadResults(true), loadRuns()]);
 }
 
 function renderParameters() {
@@ -96,7 +103,7 @@ async function loadAlgorithms() {
     algorithmSelect.replaceChildren();
     for (const algorithm of catalog) {
       const item = document.createElement("p");
-      item.textContent = `${algorithm.name} — ${algorithm.status}`;
+      item.textContent = `${algorithm.name} — ${algorithm.status}; ${algorithm.executable ? "available to run" : "not available to run"}`;
       container.append(item);
       const option = document.createElement("option");
       option.value = algorithm.id;
@@ -142,12 +149,92 @@ async function loadSetups() {
       name.textContent = record.setup.name;
       const detail = document.createElement("pre");
       detail.textContent = JSON.stringify(record.setup, null, 2);
-      card.append(name, detail);
+      const run = document.createElement("button");
+      run.type = "button";
+      run.textContent = "Run backtest";
+      run.disabled = record.setup.algorithm !== "one-bar-momentum";
+      run.addEventListener("click", async () => {
+        run.disabled = true;
+        try {
+          await request("/api/runs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ setup_id: record.id }),
+          });
+          message.textContent = `Backtest queued: ${record.setup.name}`;
+          message.classList.remove("error");
+          await loadRuns();
+        } catch (error) {
+          message.textContent = `Unable to start backtest: ${error.message}`;
+          message.classList.add("error");
+        } finally {
+          run.disabled = false;
+        }
+      });
+      card.append(name, run, detail);
       setupList.append(card);
     }
   } catch (error) {
     setupList.textContent = `Unable to load setups: ${error.message}`;
     setupList.classList.add("error");
+  }
+}
+
+async function loadRuns(reset = true) {
+  clearTimeout(runTimer);
+  if (reset) {
+    runOffset = 0;
+    activeRuns = false;
+    runList.replaceChildren();
+  }
+  moreRuns.disabled = true;
+  try {
+    const page = await request(`/api/runs?limit=50&offset=${runOffset}`);
+    const records = page.runs;
+    if (!records.length && runOffset === 0) runList.textContent = "No workspace runs yet.";
+    for (const record of records) {
+      const card = document.createElement("details");
+      card.className = "setup";
+      addText(card, "summary", `${record.setup.name} · ${record.setup.trading_pair} · ${record.status}`);
+      if (record.error) addText(card, "p", record.error).className = "error";
+      if (record.status === "completed") {
+        const view = addText(card, "button", "Load run result");
+        view.type = "button";
+        const visual = document.createElement("div");
+        card.append(visual);
+        view.addEventListener("click", async () => {
+          view.disabled = true;
+          try {
+            const full = await request(`/api/runs/${encodeURIComponent(record.id)}`);
+            addText(visual, "p", `Payoff: ${full.result.payoff} ${record.rules.currency}`);
+            renderResult(visual, full.result);
+            addText(visual, "pre", JSON.stringify({
+              rejected_orders: full.result.order_history.filter(order => order.status.startsWith("rejected")).length,
+              open_position: full.result.open_position,
+              pending_orders: full.result.order_history.filter(order => order.status === "pending"),
+              tax_pending: full.result.tax_pending,
+              tax_settlements: full.result.tax_settlements,
+              source_sha256: full.result.source_sha256,
+            }, null, 2));
+          } catch (error) {
+            addText(visual, "p", `Unable to load run: ${error.message}`).className = "error";
+            view.disabled = false;
+          }
+        });
+      }
+      runList.append(card);
+    }
+    runOffset += records.length;
+    moreRuns.hidden = !page.has_more;
+    activeRuns ||= records.some(record => record.status === "queued" || record.status === "running");
+    if (activeRuns) {
+      runTimer = setTimeout(() => loadRuns(true), 2000);
+    }
+  } catch (error) {
+    runList.textContent = `Unable to load runs: ${error.message}`;
+    runList.classList.add("error");
+  } finally {
+    moreRuns.disabled = false;
   }
 }
 
@@ -460,6 +547,7 @@ sourceSelect.addEventListener("change", updateSource);
 optimizationForm.elements.setup_id.addEventListener("change", renderOptimizationRanges);
 form.elements.source_file.addEventListener("change", () => { uploadedFile = null; uploadedId = null; });
 moreResults.addEventListener("click", () => loadResults(false));
+moreRuns.addEventListener("click", () => loadRuns(false));
 
 optimizationForm.addEventListener("submit", async event => {
   event.preventDefault();
@@ -511,7 +599,7 @@ rulesForm.addEventListener("submit", async event => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(rules),
     });
-    rulesMessage.textContent = "Rule draft saved locally. Execution is not available yet.";
+    rulesMessage.textContent = "Rules saved locally.";
     await loadTradingRules();
   } catch (error) {
     rulesMessage.classList.add("error");
@@ -558,7 +646,7 @@ form.addEventListener("submit", async event => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(setup),
     });
-    message.textContent = "Setup saved locally. Execution is not available yet.";
+    message.textContent = "Setup saved locally. Run it from Saved setups.";
     await loadSetups();
   } catch (error) {
     message.classList.add("error");

@@ -31,7 +31,17 @@ def load_parquet_bars(
     if timeframe is None:
         timeframe = TimeFrame(unit=TimeUnit.MINUTE, multiplier=1)
     with pq.ParquetFile(path) as parquet:
-        for batch in parquet.iter_batches(batch_size=batch_size, use_threads=False):
+        columns = None
+        if timestamp_column is not None:
+            names = parquet.schema_arrow.names
+            lowered = [name.lower() for name in names]
+            if len(set(lowered)) != len(lowered):
+                raise ValueError("parquet column names must be unique ignoring case")
+            wanted = {timestamp_column.lower(), "open", "high", "low", "close", "volume"}
+            columns = [name for name in names if name.lower() in wanted]
+        for batch in parquet.iter_batches(
+            batch_size=batch_size, use_threads=False, columns=columns
+        ):
             if max_bars is not None:
                 batch = batch.slice(0, max_bars - len(bars))
             frame = pa.Table.from_batches([batch]).to_pandas()
@@ -39,7 +49,9 @@ def load_parquet_bars(
             if timestamp_column is not None:
                 time_column = timestamp_column.lower()
                 if time_column not in frame.columns:
-                    raise ValueError("parquet missing timestamp column: {}".format(timestamp_column))
+                    raise ValueError(
+                        "parquet missing timestamp column: {}".format(timestamp_column)
+                    )
                 frame = frame.set_index(time_column)
             elif not isinstance(frame.index, pd.DatetimeIndex):
                 time_column = next(

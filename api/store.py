@@ -97,7 +97,7 @@ class OptimizationStore:
 
 
 class TradingRulesStore:
-    """Persist editable rule drafts, not executable engine rules."""
+    """Persist editable linear trading rules."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -146,6 +146,15 @@ class TradingRulesStore:
                 "ORDER BY broker, trading_pair"
             ).fetchall()
         return [self._record(row) for row in rows]
+
+    def get(self, broker: str, trading_pair: str) -> Optional[Dict[str, Any]]:
+        with sqlite3.connect(str(self.path)) as connection:
+            row = connection.execute(
+                "SELECT id, created_at, updated_at, rules_json FROM trading_rules "
+                "WHERE broker = ? AND trading_pair = ?",
+                (broker, trading_pair),
+            ).fetchone()
+        return self._record(row) if row else None
 
     @staticmethod
     def _record(row: tuple) -> Dict[str, Any]:

@@ -6,6 +6,7 @@ import socket
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
@@ -130,7 +131,7 @@ def test_setup_workflow_and_execution_gate(local_url, tmp_path):
             page.get_by_role("button", name="Sign in").click()
             expect(page.get_by_text("Consecutive candle limit — planned")).to_be_visible()
             expect(page.get_by_text("One-bar momentum — implemented")).to_be_visible()
-            expect(page.get_by_role("button", name="Run backtest")).to_be_disabled()
+            expect(page.locator("#setups button")).to_have_count(0)
             page.get_by_label("Setup name").fill("Other broker SMA")
             page.get_by_label("Broker", exact=True).fill("Other broker")
             page.get_by_label("Trading pair", exact=True).fill("BTCUSD")
@@ -201,10 +202,87 @@ def test_setup_workflow_and_execution_gate(local_url, tmp_path):
             expect(
                 empty.get_by_text("No closed trades were saved for this result.")
             ).to_be_visible()
-            expect(page.get_by_role("button", name="Run backtest")).to_be_disabled()
+            expect(page.locator("#setups button:disabled")).to_have_count(2)
             page.get_by_role("button", name="Sign out").click()
             expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
             assert page.request.get(local_url + "/api/setups").status == 401
+        finally:
+            browser.close()
+
+
+def test_user_runs_uploaded_backtest_and_browses_persisted_result(local_url, tmp_path):
+    parquet = tmp_path / "causal.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "DateTime_UTC": [
+                    datetime(2025, 1, 31, 23, minute, tzinfo=timezone.utc)
+                    for minute in (55, 58, 59)
+                ],
+                "open": [100, 120, 140],
+                "high": [110, 130, 150],
+                "low": [100, 120, 140],
+                "close": [110, 130, 150],
+                "volume": [1, 1, 1],
+            }
+        ),
+        parquet,
+    )
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE") or None,
+            headless=True,
+        )
+        try:
+            page = browser.new_page()
+            page.goto(local_url)
+            page.get_by_label("Password").fill("test-only-password")
+            page.get_by_role("button", name="Sign in").click()
+            page.get_by_label("Rules broker").fill("XP")
+            page.get_by_label("Rules trading pair").fill("WIN")
+            page.get_by_label("Settlement currency (3-letter code)").fill("BRL")
+            page.get_by_label("Price tick size").fill("5")
+            page.get_by_label("Value per tick and contract").fill("1")
+            page.get_by_label("Margin per contract").fill("155")
+            page.get_by_label("Round-trip fee per contract").fill("0.5")
+            page.get_by_label("Daily withholding on net profit (%)").fill("1")
+            page.get_by_label("Monthly tax on net profit (%)").fill("20")
+            page.get_by_label("Carry monthly losses forward").select_option("true")
+            page.get_by_label("Carry unused withholding forward").select_option("true")
+            page.get_by_label("Tax settlement").select_option("local_period_end")
+            page.get_by_label("Partial-month tax").select_option("pending")
+            page.get_by_label("Tax rounding").select_option("half_up")
+            page.get_by_label("Currency decimal places").fill("2")
+            page.get_by_role("button", name="Save or replace rule draft").click()
+            expect(page.locator("#rules-message")).to_contain_text("Rules saved")
+            page.get_by_label("Setup name").fill("Causal WIN")
+            page.get_by_label("Algorithm").select_option("one-bar-momentum")
+            page.get_by_label("Broker", exact=True).fill("XP")
+            page.get_by_label("Trading pair", exact=True).fill("WIN")
+            page.get_by_label("Initial balance").fill("0")
+            page.get_by_label("Allow negative balance").check()
+            page.get_by_label("Data source").select_option("upload")
+            page.get_by_label("Parquet file (maximum 100 MiB)").set_input_files(parquet)
+            page.get_by_label("Bar duration (minutes)").fill("1")
+            page.get_by_label("Start date").fill("2025-01-31")
+            page.get_by_label("End date").fill("2025-01-31")
+            page.get_by_label("Trading timezone (IANA)").fill("UTC")
+            page.get_by_role("button", name="Save setup").click()
+            page.locator("#setups").get_by_text("Causal WIN", exact=True).click()
+            page.locator("#setups").get_by_role("button", name="Run backtest").click()
+            expect(page.locator("#runs")).to_contain_text("completed", timeout=15000)
+            page.locator("#runs summary").click()
+            page.get_by_role("button", name="Load run result").click()
+            expect(page.locator("#runs")).to_contain_text("Payoff: 2.80 BRL")
+            expect(page.locator("#runs").get_by_role("img")).to_be_visible()
+            expect(
+                page.locator("#runs").get_by_role("cell", name="3.5", exact=True)
+            ).to_be_visible()
+            page.reload()
+            expect(page.locator("#runs")).to_contain_text("completed")
+            page.locator("#runs summary").click()
+            page.get_by_role("button", name="Load run result").click()
+            expect(page.locator("#runs")).to_contain_text("Payoff: 2.80 BRL")
         finally:
             browser.close()
 
@@ -309,8 +387,13 @@ def test_wdo_m4_multiple_setups_and_execution_gate(local_url, tmp_path):
             page.reload()
             expect(page.get_by_text("XP · WDO$N", exact=True)).to_be_visible()
             expect(page.get_by_text("WDO volume range · draft", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name="Run backtest")).to_be_disabled()
-            assert page.request.post(local_url + "/api/runs").status == 503
+            expect(page.locator("#setups button:disabled")).to_have_count(2)
+            assert (
+                page.request.post(
+                    local_url + "/api/runs", data={"setup_id": setups[0]["id"]}
+                ).status
+                == 422
+            )
             assert page.request.post(local_url + "/api/optimization-runs").status == 503
         finally:
             browser.close()

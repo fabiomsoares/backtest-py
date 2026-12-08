@@ -28,15 +28,15 @@
     <div id="workspace" hidden>
       <div class="toolbar"><button id="logout" type="button">Sign out</button></div>
       <section class="notice" role="status">
-        <strong>Execution is not available yet.</strong>
-        <span>The causal engine is still being implemented. Setups are saved locally; no new backtests are run.</span>
+        <strong>One-bar momentum backtests are available.</strong>
+        <span>Other algorithms and optimization remain unavailable for execution.</span>
       </section>
       <div class="layout">
         <section class="panel">
           <h2>Trusted algorithms</h2>
           <div id="algorithm" aria-live="polite">Loading algorithms…</div>
           <h2>Create a backtest setup</h2>
-          <p>Dates are inclusive. Broker and pair are saved as identifiers; draft rules are not yet connected to execution.</p>
+          <p>Dates are inclusive in the trading timezone. Save a setup, then run it from Saved setups. Matching, complete trading rules are required.</p>
           <form id="setup-form">
             <label>Setup name <input name="name" required maxlength="100" placeholder="My strategy"></label>
             <div class="grid">
@@ -66,7 +66,6 @@
             </fieldset>
             <div class="actions">
               <button type="submit">Save setup</button>
-              <button type="button" disabled title="Execution is not available yet">Run backtest</button>
             </div>
             <p id="form-message" role="status" aria-live="polite"></p>
           </form>
@@ -90,7 +89,7 @@
             <p id="optimization-message" role="status" aria-live="polite"></p>
           </form>
           <h2>Linear contract rule drafts</h2>
-          <p>Saved per exact broker and pair. Saving replaces any existing draft for that pair. These rules are not used for execution yet.</p>
+          <p>Saved per exact broker and pair. Saving replaces any existing draft for that pair. Complete all tax fields to run a backtest.</p>
           <form id="rules-form">
             <div class="grid">
               <label>Rules broker <input name="broker" required maxlength="100"></label>
@@ -126,6 +125,11 @@
           <section class="panel result-panel">
             <h2>Saved rule drafts</h2>
             <div id="trading-rules" aria-live="polite">Loading rule drafts…</div>
+          </section>
+          <section class="panel result-panel">
+            <h2>Workspace runs</h2>
+            <div id="runs" aria-live="polite">Loading runs…</div>
+            <button id="more-runs" type="button" hidden>Load more runs</button>
           </section>
           <section class="panel result-panel">
             <h2>Backtest results</h2>

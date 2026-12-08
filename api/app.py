@@ -1,4 +1,4 @@
-"""Local-only API and web interface for backtest setup drafts."""
+"""Local-only API and web interface for backtest setups and runs."""
 
 import os
 from contextlib import asynccontextmanager
@@ -20,15 +20,14 @@ from api.models.schemas import (
     LinearTradingRulesDraft,
     LoginRequest,
     OptimizationDraft,
+    RunRequest,
 )
 from api.results import ResultReader
+from api.run_service import RunService
 from api.store import OptimizationStore, SetupStore, TradingRulesStore
 from api.uploads import UploadStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-EXECUTION_UNAVAILABLE = (
-    "Execution is unavailable until the causal engine and this algorithm are implemented."
-)
 
 
 def create_app(database_path: Path) -> FastAPI:
@@ -39,10 +38,14 @@ def create_app(database_path: Path) -> FastAPI:
         app.state.optimizations = OptimizationStore(database_path)
         app.state.trading_rules = TradingRulesStore(database_path)
         app.state.uploads = UploadStore(database_path.parent / (database_path.stem + "_uploads"))
+        app.state.runs = RunService(database_path, app.state.uploads)
         app.state.results = ResultReader(
             Path(os.environ.get("BACKTEST_RESULTS_DB", "data/backtest_results.sqlite3"))
         )
-        yield
+        try:
+            yield
+        finally:
+            app.state.runs.close()
 
     app = FastAPI(
         title="Backtest local workspace", lifespan=lifespan, docs_url=None, redoc_url=None
@@ -82,19 +85,20 @@ def create_app(database_path: Path) -> FastAPI:
             return JSONResponse(
                 {"detail": "Cross-origin requests are not allowed"}, status_code=403
             )
+        if request.url.path.startswith("/api/") and request.url.path != "/api/auth/login":
+            token = request.cookies.get("backtest_session", "")
+            if not request.app.state.auth.authenticated(token):
+                return JSONResponse({"detail": "Authentication required"}, status_code=401)
         if request.method == "POST" and request.url.path in (
             "/api/setups",
             "/api/auth/login",
             "/api/trading-rules",
             "/api/optimizations",
+            "/api/runs",
         ):
             content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
                 return JSONResponse({"detail": "JSON content required"}, status_code=415)
-        if request.url.path.startswith("/api/") and request.url.path != "/api/auth/login":
-            token = request.cookies.get("backtest_session", "")
-            if not request.app.state.auth.authenticated(token):
-                return JSONResponse({"detail": "Authentication required"}, status_code=401)
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -203,9 +207,40 @@ def create_app(database_path: Path) -> FastAPI:
             raise HTTPException(status_code=404, detail="Result not found")
         return value
 
-    @app.post("/api/runs")
-    def start_run():
-        raise HTTPException(status_code=503, detail=EXECUTION_UNAVAILABLE)
+    @app.post("/api/runs", status_code=202)
+    def start_run(draft: RunRequest, request: Request):
+        record = request.app.state.store.get(str(draft.setup_id))
+        if record is None:
+            raise HTTPException(status_code=404, detail="Backtest setup not found")
+        setup = BacktestSetup.model_validate(record["setup"])
+        if setup.algorithm != "one-bar-momentum":
+            raise HTTPException(
+                status_code=422, detail="Only one-bar momentum is available for causal execution"
+            )
+        rules = request.app.state.trading_rules.get(setup.broker, setup.trading_pair)
+        if rules is None:
+            raise HTTPException(
+                status_code=422, detail="Trading rules for this broker and pair are required"
+            )
+        try:
+            return request.app.state.runs.start(
+                setup, LinearTradingRulesDraft.model_validate(rules["rules"])
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/runs")
+    def list_runs(request: Request, limit: int = 50, offset: int = 0):
+        if not 1 <= limit <= 100 or not 0 <= offset <= 1000000:
+            raise HTTPException(status_code=422, detail="Invalid pagination")
+        return request.app.state.runs.list(limit, offset)
+
+    @app.get("/api/runs/{identifier}")
+    def get_run(identifier: UUID, request: Request):
+        record = request.app.state.runs.get(str(identifier))
+        if record is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return record
 
     @app.get("/", include_in_schema=False)
     def index():

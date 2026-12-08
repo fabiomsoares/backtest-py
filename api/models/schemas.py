@@ -24,6 +24,11 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
+class RunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    setup_id: UUID
+
+
 class DataSource(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     kind: Literal["url", "upload"]
