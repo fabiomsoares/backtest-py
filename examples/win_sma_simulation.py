@@ -25,10 +25,12 @@ from backtest import (
     TraderAgent,
     TradingPair,
     TradingRules,
+    TimeFrame,
     TwoCandleLimitAlgorithm,
 )
 from backtest.data.parquet import load_parquet_bars
 from backtest.models.financial_entities import Account, AssetType, TaxRegime
+from backtest.models.market_data import TimeUnit
 from backtest.models.trading_rules import (
     Fee,
     FeeTiming,
@@ -38,8 +40,20 @@ from backtest.models.trading_rules import (
 from backtest.visualization.reports import generate_simulation_html_report
 
 
-def load_bars(path: str, max_bars: Optional[int] = 1000) -> List[BarData]:
-    return load_parquet_bars(path, symbol="WIN$NBRL", max_bars=max_bars)
+def load_bars(
+    path: str,
+    max_bars: Optional[int] = 1000,
+    *,
+    bar_minutes: int = 1,
+    timestamp_column: Optional[str] = None,
+) -> List[BarData]:
+    return load_parquet_bars(
+        path,
+        symbol="WIN$NBRL",
+        max_bars=max_bars,
+        timeframe=TimeFrame(TimeUnit.MINUTE, bar_minutes),
+        timestamp_column=timestamp_column,
+    )
 
 
 def make_context(
@@ -55,6 +69,8 @@ def make_context(
     point_size: Decimal = Decimal("1"),
     expire_after_bars: int = 3,
     volume: Decimal = Decimal("1"),
+    bar_minutes: int = 1,
+    timestamp_column: Optional[str] = None,
 ) -> SimulationContext:
     brl = Asset("BRL", "Brazilian Real", AssetType.CURRENCY, Decimal("0.01"))
     win = Asset("WIN$N", "Mini Ibovespa Index", AssetType.INDICE, Decimal("1"))
@@ -112,7 +128,10 @@ def make_context(
         parameters=tuple(parameters),
         id="xp-win-{}".format(strategy),
     )
-    bars = load_bars(data_path, max_bars=max_bars)
+    bars = load_bars(
+        data_path, max_bars=max_bars, bar_minutes=bar_minutes,
+        timestamp_column=timestamp_column,
+    )
     return SimulationContext(
         accounts=[
             SimulationAccount(
@@ -153,6 +172,8 @@ def main() -> None:
     )
     parser.add_argument("--expire-after-bars", type=int, default=3)
     parser.add_argument("--volume", type=Decimal, default=Decimal("1"))
+    parser.add_argument("--bar-minutes", type=int, default=1, help="Input bar duration in minutes")
+    parser.add_argument("--timestamp-column", help="Explicit Parquet timestamp column")
     parser.add_argument("--database", default="data/backtest_results.sqlite3")
     parser.add_argument(
         "--html",
@@ -165,6 +186,8 @@ def main() -> None:
         parser.error("--html must not overwrite the database or input parquet")
     if args.max_bars < 0:
         parser.error("--max-bars cannot be negative")
+    if args.bar_minutes <= 0:
+        parser.error("--bar-minutes must be positive")
     if args.expire_after_bars <= 0:
         parser.error("--expire-after-bars must be positive")
     positive = (args.stop_loss_points, args.take_profit_points, args.point_size, args.volume)
@@ -186,6 +209,8 @@ def main() -> None:
         point_size=args.point_size,
         expire_after_bars=args.expire_after_bars,
         volume=args.volume,
+        bar_minutes=args.bar_minutes,
+        timestamp_column=args.timestamp_column,
     )
     print(
         "Loaded {} bars ({})".format(

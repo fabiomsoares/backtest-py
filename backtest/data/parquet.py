@@ -14,24 +14,34 @@ def load_parquet_bars(
     path: str,
     symbol: str,
     max_bars: Optional[int] = None,
+    *,
+    timeframe: Optional[TimeFrame] = None,
+    timestamp_column: Optional[str] = None,
 ) -> List[BarData]:
     """Read the first physical rows, stopping before materializing the full file.
 
     Input must be chronological. ``None`` explicitly reads the entire file;
-    a positive limit bounds decoded batches and constructed bars.
+    a positive limit bounds decoded batches and constructed bars. An explicit
+    timestamp column takes precedence over a datetime index.
     """
     if max_bars is not None and max_bars <= 0:
         raise ValueError("max_bars must be positive or None")
     batch_size = min(max_bars, 4096) if max_bars is not None else 4096
     bars: List[BarData] = []
-    timeframe = TimeFrame(unit=TimeUnit.MINUTE, multiplier=1)
+    if timeframe is None:
+        timeframe = TimeFrame(unit=TimeUnit.MINUTE, multiplier=1)
     with pq.ParquetFile(path) as parquet:
         for batch in parquet.iter_batches(batch_size=batch_size, use_threads=False):
             if max_bars is not None:
                 batch = batch.slice(0, max_bars - len(bars))
             frame = pa.Table.from_batches([batch]).to_pandas()
             frame.columns = [str(column).lower() for column in frame.columns]
-            if not isinstance(frame.index, pd.DatetimeIndex):
+            if timestamp_column is not None:
+                time_column = timestamp_column.lower()
+                if time_column not in frame.columns:
+                    raise ValueError("parquet missing timestamp column: {}".format(timestamp_column))
+                frame = frame.set_index(time_column)
+            elif not isinstance(frame.index, pd.DatetimeIndex):
                 time_column = next(
                     (
                         column

@@ -1092,6 +1092,20 @@ class SimulationEngine:
                     "broker_id": str(broker_id),
                     "pair_code": pair_code,
                     "bars": len(ordered),
+                    "timeframes": [
+                        {
+                            "unit": timeframe.unit.value,
+                            "multiplier": timeframe.multiplier,
+                            "offset": timeframe.offset,
+                            "code": timeframe.code,
+                        }
+                        for timeframe in sorted(
+                            {bar.timeframe for bar in ordered},
+                            key=lambda frame: (
+                                frame.unit.value, frame.multiplier, frame.offset, frame.code
+                            ),
+                        )
+                    ],
                     "start": ordered[0].timestamp.isoformat() if ordered else None,
                     "end": ordered[-1].timestamp.isoformat() if ordered else None,
                     "sha256": digest.hexdigest(),

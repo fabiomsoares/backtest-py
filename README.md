@@ -158,6 +158,10 @@ first N physical rows, not a random sample or a full-file sort. Decoding can
 still require reading compressed Parquet pages. Downloading a file still
 transfers the full file; the limit bounds loading and simulation.
 
+For M15 files with a timezone-aware `DateTime_UTC` column, pass
+`--bar-minutes 15 --timestamp-column DateTime_UTC`. Without these options the
+example uses M1 and the existing datetime index or default timestamp columns.
+
 The example configures XP, `WIN$NBRL`, a `0.2` price multiplier, `R$155.00`
 margin per contract, an `R$0.50` close fee, and 1% withholding on profitable
 closes. Results are saved in `data/backtest_results.sqlite3`.
