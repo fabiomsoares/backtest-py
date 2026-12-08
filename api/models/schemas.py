@@ -57,6 +57,23 @@ class DataSource(BaseModel):
         return self
 
 
+class LinearTradingRulesDraft(BaseModel):
+    """Unexecuted linear-contract rules for one broker and pair."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    broker: str = Field(min_length=1, max_length=100)
+    trading_pair: str = Field(min_length=1, max_length=100)
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    tick_size: Decimal = Field(gt=0, allow_inf_nan=False)
+    tick_value: Decimal = Field(gt=0, allow_inf_nan=False)
+    margin_per_contract: Decimal = Field(ge=0, allow_inf_nan=False)
+    round_trip_fee_per_contract: Decimal = Field(ge=0, allow_inf_nan=False)
+    daily_withholding_percent: Decimal = Field(ge=0, le=100, allow_inf_nan=False)
+    monthly_tax_percent: Decimal = Field(ge=0, le=100, allow_inf_nan=False)
+    carry_monthly_losses: bool = Field(strict=True)
+    carry_unused_withholding: bool = Field(strict=True)
+
+
 class BacktestSetup(BaseModel):
     """A saved setup, not an executed or validated backtest."""
 
@@ -72,7 +89,8 @@ class BacktestSetup(BaseModel):
     start_date: date
     end_date: date
     timezone: str = Field(default="America/Sao_Paulo", min_length=1, max_length=100)
-    initial_balance: Decimal = Field(default=Decimal("100000"), gt=0, allow_inf_nan=False)
+    initial_balance: Decimal = Field(default=Decimal("100000"), ge=0, allow_inf_nan=False)
+    allow_negative_balance: bool = False
 
     @model_validator(mode="after")
     def validate_setup(self) -> "BacktestSetup":

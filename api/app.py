@@ -15,9 +15,9 @@ from fastapi.staticfiles import StaticFiles
 
 from api.auth import LocalAuth, LoginRateLimitError, SESSION_SECONDS
 from api.catalog import algorithms as algorithm_catalog
-from api.models.schemas import BacktestSetup, LoginRequest
+from api.models.schemas import BacktestSetup, LinearTradingRulesDraft, LoginRequest
 from api.results import ResultReader
-from api.store import SetupStore
+from api.store import SetupStore, TradingRulesStore
 from api.uploads import UploadStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -31,6 +31,7 @@ def create_app(database_path: Path) -> FastAPI:
     async def lifespan(app: FastAPI):
         app.state.auth = LocalAuth(os.environ.get("BACKTEST_APP_PASSWORD", ""))
         app.state.store = SetupStore(database_path)
+        app.state.trading_rules = TradingRulesStore(database_path)
         app.state.uploads = UploadStore(database_path.parent / (database_path.stem + "_uploads"))
         app.state.results = ResultReader(
             Path(os.environ.get("BACKTEST_RESULTS_DB", "data/backtest_results.sqlite3"))
@@ -75,7 +76,11 @@ def create_app(database_path: Path) -> FastAPI:
             return JSONResponse(
                 {"detail": "Cross-origin requests are not allowed"}, status_code=403
             )
-        if request.method == "POST" and request.url.path in ("/api/setups", "/api/auth/login"):
+        if request.method == "POST" and request.url.path in (
+            "/api/setups",
+            "/api/auth/login",
+            "/api/trading-rules",
+        ):
             content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
                 return JSONResponse({"detail": "JSON content required"}, status_code=415)
@@ -130,6 +135,14 @@ def create_app(database_path: Path) -> FastAPI:
     @app.get("/api/setups")
     def list_setups(request: Request):
         return request.app.state.store.list()
+
+    @app.get("/api/trading-rules")
+    def trading_rules(request: Request):
+        return request.app.state.trading_rules.list()
+
+    @app.post("/api/trading-rules")
+    def save_trading_rules(rules: LinearTradingRulesDraft, request: Request):
+        return request.app.state.trading_rules.save(rules)
 
     @app.post("/api/setups", status_code=201)
     def save_setup(setup: BacktestSetup, request: Request):

@@ -8,6 +8,9 @@ const form = document.querySelector("#setup-form");
 const message = document.querySelector("#form-message");
 const setupList = document.querySelector("#setups");
 const resultList = document.querySelector("#results");
+const rulesForm = document.querySelector("#rules-form");
+const rulesMessage = document.querySelector("#rules-message");
+const rulesList = document.querySelector("#trading-rules");
 const algorithmSelect = form.elements.algorithm;
 const sourceSelect = form.elements.source_kind;
 const moreResults = document.querySelector("#more-results");
@@ -21,6 +24,7 @@ function showLogin() {
   loginPane.hidden = false;
   setupList.replaceChildren();
   resultList.replaceChildren();
+  rulesList.replaceChildren();
   catalog = [];
   uploadedFile = null;
   uploadedId = null;
@@ -44,13 +48,14 @@ async function showWorkspace() {
   workspace.hidden = false;
   loginMessage.textContent = "";
   resultOffset = 0;
-  await Promise.all([loadAlgorithms(), loadSetups(), loadResults(true)]);
+  await Promise.all([loadAlgorithms(), loadSetups(), loadTradingRules(), loadResults(true)]);
 }
 
 function renderParameters() {
   const current = catalog.find(item => item.id === algorithmSelect.value);
   const container = document.querySelector("#parameters");
   container.replaceChildren();
+  document.querySelector("#algorithm-description").textContent = current?.parameters.description || "";
   if (!current) return;
   const schema = current.parameters;
   for (const [name, property] of Object.entries(schema.properties)) {
@@ -120,6 +125,30 @@ async function loadSetups() {
   } catch (error) {
     setupList.textContent = `Unable to load setups: ${error.message}`;
     setupList.classList.add("error");
+  }
+}
+
+async function loadTradingRules() {
+  try {
+    const records = await request("/api/trading-rules");
+    rulesList.replaceChildren();
+    if (!records.length) {
+      rulesList.textContent = "No saved rule drafts yet.";
+      return;
+    }
+    for (const record of records) {
+      const card = document.createElement("details");
+      card.className = "setup";
+      const title = document.createElement("summary");
+      title.textContent = `${record.rules.broker} · ${record.rules.trading_pair}`;
+      const detail = document.createElement("pre");
+      detail.textContent = JSON.stringify(record.rules, null, 2);
+      card.append(title, detail);
+      rulesList.append(card);
+    }
+  } catch (error) {
+    rulesList.textContent = `Unable to load rule drafts: ${error.message}`;
+    rulesList.classList.add("error");
   }
 }
 
@@ -212,6 +241,31 @@ sourceSelect.addEventListener("change", updateSource);
 form.elements.source_file.addEventListener("change", () => { uploadedFile = null; uploadedId = null; });
 moreResults.addEventListener("click", () => loadResults(false));
 
+rulesForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = rulesForm.querySelector('button[type="submit"]');
+  button.disabled = true;
+  rulesMessage.textContent = "Saving…";
+  rulesMessage.classList.remove("error");
+  try {
+    const rules = Object.fromEntries(new FormData(rulesForm).entries());
+    rules.carry_monthly_losses = rules.carry_monthly_losses === "true";
+    rules.carry_unused_withholding = rules.carry_unused_withholding === "true";
+    await request("/api/trading-rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(rules),
+    });
+    rulesMessage.textContent = "Rule draft saved locally. Execution is not available yet.";
+    await loadTradingRules();
+  } catch (error) {
+    rulesMessage.classList.add("error");
+    rulesMessage.textContent = `Unable to save: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 form.addEventListener("submit", async event => {
   event.preventDefault();
   const button = form.querySelector('button[type="submit"]');
@@ -220,6 +274,7 @@ form.addEventListener("submit", async event => {
   message.classList.remove("error");
   try {
     const setup = Object.fromEntries(new FormData(form).entries());
+    setup.allow_negative_balance = form.elements.allow_negative_balance.checked;
     setup.parameters = {};
     for (const input of document.querySelectorAll("#parameters input")) {
       if (input.value !== "") setup.parameters[input.dataset.parameter] = input.value;

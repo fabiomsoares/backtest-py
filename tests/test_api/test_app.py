@@ -214,21 +214,80 @@ def test_different_algorithms_and_markets_have_independent_validation(tmp_path, 
 def test_daily_open_comparison_setups_are_validated(tmp_path, setup_data):
     setup_data.update(
         algorithm="daily-open-comparison",
-        trading_pair="WDO$NBRL",
+        trading_pair="WDO$N",
         bar_minutes=4,
+        initial_balance="0",
+        allow_negative_balance=True,
         parameters={"entry_time": "09:30", "hard_close_time": "17:28", "volume": "1"},
     )
     with client_for(tmp_path / "setups.sqlite3") as client:
         login(client)
         response = client.post("/api/setups", json=setup_data)
         assert response.status_code == 201
+        assert response.json()["setup"]["initial_balance"] == "0"
+        assert response.json()["setup"]["allow_negative_balance"] is True
         assert response.json()["setup"]["parameters"]["hard_close_time"] == "17:28:00"
         setup_data["parameters"]["hard_close_time"] = "09:00"
         assert client.post("/api/setups", json=setup_data).status_code == 422
         setup_data["parameters"]["hard_close_time"] = "17:28"
         setup_data["parameters"]["volume"] = 0
         assert client.post("/api/setups", json=setup_data).status_code == 422
+        setup_data["parameters"]["volume"] = 1
+        setup_data["parameters"]["entry_time"] = "09:30:00-03:00"
+        assert client.post("/api/setups", json=setup_data).status_code == 422
+        setup_data["parameters"]["entry_time"] = "09:30"
+        setup_data["initial_balance"] = "-1"
+        assert client.post("/api/setups", json=setup_data).status_code == 422
+        assert len(client.get("/api/setups").json()) == 1
         assert client.post("/api/runs").status_code == 503
+
+
+def test_linear_rule_drafts_persist_replace_and_validate(tmp_path):
+    path = tmp_path / "setups.sqlite3"
+    rules = {
+        "broker": "XP",
+        "trading_pair": "WDO$N",
+        "currency": "BRL",
+        "tick_size": "0.5",
+        "tick_value": "5",
+        "margin_per_contract": "155",
+        "round_trip_fee_per_contract": "2.50",
+        "daily_withholding_percent": "1",
+        "monthly_tax_percent": "20",
+        "carry_monthly_losses": True,
+        "carry_unused_withholding": True,
+    }
+    with client_for(path) as client:
+        assert client.get("/api/trading-rules").status_code == 401
+        assert client.post("/api/trading-rules", json=rules).status_code == 401
+        login(client)
+        assert client.post("/api/trading-rules", content="{}").status_code == 415
+        assert (
+            client.post(
+                "/api/trading-rules", json=rules, headers={"Origin": "https://attacker.example"}
+            ).status_code
+            == 403
+        )
+        created = client.post("/api/trading-rules", json=rules).json()
+        assert created["rules"] == rules
+        for changes in (
+            {"tick_size": "0"},
+            {"tick_value": "NaN"},
+            {"monthly_tax_percent": "101"},
+            {"round_trip_fee_per_contract": "-1"},
+            {"carry_unused_withholding": "true"},
+        ):
+            assert client.post("/api/trading-rules", json={**rules, **changes}).status_code == 422
+        assert client.get("/api/trading-rules").json() == [created]
+    with client_for(path) as client:
+        login(client)
+        assert client.get("/api/trading-rules").json() == [created]
+        rules["round_trip_fee_per_contract"] = "3.00"
+        replaced = client.post("/api/trading-rules", json=rules).json()
+        assert replaced["id"] == created["id"]
+        assert replaced["created_at"] == created["created_at"]
+        assert replaced["rules"] == rules
+        assert client.get("/api/trading-rules").json() == [replaced]
 
 
 def test_upload_requires_auth_valid_parquet_and_existing_reference(

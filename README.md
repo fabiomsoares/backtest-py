@@ -147,9 +147,18 @@ to 100 MiB and stored beside the setup database. Their schema must include
 OHLC, `volume`, and the selected timestamp column; data values and timestamps
 are not yet validated for simulation. URLs and drafts are stored in plaintext,
 so do not put credentials in their query strings. Broker names and pairs are
-identifiers, not configured trading rules.
+identifiers. The workspace can save linear-contract rule drafts per broker
+and pair in its SQLite database; these drafts are not connected to the engine.
+The draft tax fields describe daily withholding on realized profit after fees,
+credited against monthly tax on net profit after fees, with separately selected
+loss and unused-withholding carry-forward. They are not yet calculated.
 New setup databases and uploads use private file permissions on POSIX systems;
 existing files keep their current permissions.
+
+The planned daily-open comparison algorithm and its session times can be saved
+as a setup, but are not executable yet. Zero initial balance and the option to
+allow a negative balance are also saved preferences only; margin and balance
+enforcement have not yet been implemented for the workspace.
 
 The password comes from the environment, is not saved by the application, and
 sessions expire after eight hours or on restart. This is a single-user,

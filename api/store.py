@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 from uuid import uuid4
 
-from api.models.schemas import BacktestSetup
+from api.models.schemas import BacktestSetup, LinearTradingRulesDraft
 
 
 class SetupStore:
@@ -48,3 +48,64 @@ class SetupStore:
                 "ORDER BY created_at DESC, rowid DESC"
             ).fetchall()
         return [{"id": row[0], "created_at": row[1], "setup": json.loads(row[2])} for row in rows]
+
+
+class TradingRulesStore:
+    """Persist editable rule drafts, not executable engine rules."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        with sqlite3.connect(str(self.path)) as connection:
+            connection.execute("""CREATE TABLE IF NOT EXISTS trading_rules (
+                    id TEXT PRIMARY KEY,
+                    broker TEXT NOT NULL,
+                    trading_pair TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    rules_json TEXT NOT NULL,
+                    UNIQUE (broker, trading_pair)
+                )""")
+
+    def save(self, rules: LinearTradingRulesDraft) -> Dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(str(self.path)) as connection:
+            connection.execute(
+                """INSERT INTO trading_rules
+                   (id, broker, trading_pair, created_at, updated_at, rules_json)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (broker, trading_pair) DO UPDATE SET
+                       updated_at = excluded.updated_at, rules_json = excluded.rules_json""",
+                (
+                    str(uuid4()),
+                    rules.broker,
+                    rules.trading_pair,
+                    now,
+                    now,
+                    json.dumps(rules.model_dump(mode="json")),
+                ),
+            )
+            row = connection.execute(
+                "SELECT id, created_at, updated_at, rules_json FROM trading_rules "
+                "WHERE broker = ? AND trading_pair = ?",
+                (rules.broker, rules.trading_pair),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("saved trading rules could not be read back")
+        return self._record(row)
+
+    def list(self) -> List[Dict[str, Any]]:
+        with sqlite3.connect(str(self.path)) as connection:
+            rows = connection.execute(
+                "SELECT id, created_at, updated_at, rules_json FROM trading_rules "
+                "ORDER BY broker, trading_pair"
+            ).fetchall()
+        return [self._record(row) for row in rows]
+
+    @staticmethod
+    def _record(row: tuple) -> Dict[str, Any]:
+        return {
+            "id": row[0],
+            "created_at": row[1],
+            "updated_at": row[2],
+            "rules": json.loads(row[3]),
+        }

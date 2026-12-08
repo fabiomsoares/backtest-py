@@ -56,7 +56,12 @@ class ConsecutiveLimitParameters(Parameters):
 
 
 class DailyOpenComparisonParameters(Parameters):
-    """Compare the last completed close at entry time with the day's first bar open."""
+    """At decision time, compare the last completed close with the day's first open.
+
+    Buy above or sell below at the first available bar open at or after the decision.
+    The position is closed at the first available bar open at or after hard close.
+    No trade is made on equality. This algorithm has no stop loss or take profit.
+    """
 
     entry_time: time = Field(default=time(9, 30), title="Decision time")
     hard_close_time: time = Field(default=time(17, 30), title="Hard-close time")

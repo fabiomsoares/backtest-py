@@ -36,15 +36,16 @@
           <h2>Trusted algorithms</h2>
           <div id="algorithm" aria-live="polite">Loading algorithms…</div>
           <h2>Create a backtest setup</h2>
-          <p>Dates are inclusive. Broker and pair are saved as identifiers; trading rules still need to be configured before execution.</p>
+          <p>Dates are inclusive. Broker and pair are saved as identifiers; draft rules are not yet connected to execution.</p>
           <form id="setup-form">
             <label>Setup name <input name="name" required maxlength="100" placeholder="My strategy"></label>
             <div class="grid">
               <label>Algorithm <select name="algorithm" required></select></label>
               <label>Broker <input name="broker" required maxlength="100" placeholder="Broker identifier"></label>
               <label>Trading pair <input name="trading_pair" required maxlength="100" placeholder="Trading pair identifier"></label>
-              <label>Initial balance <input name="initial_balance" type="number" min="0.000001" step="any" value="100000" required></label>
+              <label>Initial balance <input name="initial_balance" type="number" min="0" step="any" value="100000" required></label>
             </div>
+            <label class="checkbox"><input name="allow_negative_balance" type="checkbox"> Allow negative balance</label>
             <fieldset>
               <legend>Market data</legend>
               <label>Data source <select name="source_kind"><option value="url">HTTPS Parquet URL</option><option value="upload">Upload Parquet</option></select></label>
@@ -60,6 +61,7 @@
             </fieldset>
             <fieldset>
               <legend>Algorithm parameters</legend>
+              <p id="algorithm-description"></p>
               <div id="parameters" class="grid"></div>
             </fieldset>
             <div class="actions">
@@ -68,11 +70,35 @@
             </div>
             <p id="form-message" role="status" aria-live="polite"></p>
           </form>
+          <h2>Linear contract rule drafts</h2>
+          <p>Saved per exact broker and pair. Saving replaces any existing draft for that pair. These rules are not used for execution yet.</p>
+          <form id="rules-form">
+            <div class="grid">
+              <label>Rules broker <input name="broker" required maxlength="100"></label>
+              <label>Rules trading pair <input name="trading_pair" required maxlength="100"></label>
+              <label>Settlement currency (3-letter code) <input name="currency" pattern="[A-Z]{3}" required></label>
+              <label>Price tick size <input name="tick_size" type="number" min="0" step="any" required></label>
+              <label>Value per tick and contract <input name="tick_value" type="number" min="0" step="any" required></label>
+              <label>Margin per contract <input name="margin_per_contract" type="number" min="0" step="any" required></label>
+              <label>Round-trip fee per contract <input name="round_trip_fee_per_contract" type="number" min="0" step="any" required></label>
+              <label>Daily withholding on net profit (%) <input name="daily_withholding_percent" type="number" min="0" max="100" step="any" required></label>
+              <label>Monthly tax on net profit (%) <input name="monthly_tax_percent" type="number" min="0" max="100" step="any" required></label>
+              <label>Carry monthly losses forward <select name="carry_monthly_losses" required><option value="">Select</option><option value="true">Yes</option><option value="false">No</option></select></label>
+              <label>Carry unused withholding forward <select name="carry_unused_withholding" required><option value="">Select</option><option value="true">Yes</option><option value="false">No</option></select></label>
+            </div>
+            <p>Daily withholding is credited against monthly tax. Net profit means realized profit after fees.</p>
+            <button type="submit">Save or replace rule draft</button>
+            <p id="rules-message" role="status" aria-live="polite"></p>
+          </form>
         </section>
         <aside>
           <section class="panel">
             <h2>Saved setups</h2>
             <div id="setups" aria-live="polite">Loading setups…</div>
+          </section>
+          <section class="panel result-panel">
+            <h2>Saved rule drafts</h2>
+            <div id="trading-rules" aria-live="polite">Loading rule drafts…</div>
           </section>
           <section class="panel result-panel">
             <h2>Backtest results</h2>

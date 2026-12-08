@@ -18,6 +18,8 @@ fieldset { margin: 18px 0; border: 1px solid #d6e0e1; border-radius: 6px; paddin
 legend { font-weight: 700; padding: 0 6px; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
 label { display: grid; gap: 6px; margin-bottom: 12px; font-size: .9rem; font-weight: 600; }
+.checkbox { display: flex; align-items: center; gap: 8px; }
+.checkbox input { width: auto; }
 input, select { width: 100%; padding: 10px; border: 1px solid #9cadb1; border-radius: 4px; font: inherit; }
 input:focus-visible, select:focus-visible, button:focus-visible { outline: 3px solid #53bba5; outline-offset: 2px; }
 button { padding: 10px 16px; border: 0; border-radius: 4px; background: #126554; color: white; font: inherit; font-weight: 700; cursor: pointer; }

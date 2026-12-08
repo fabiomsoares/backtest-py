@@ -94,8 +94,8 @@ def test_setup_workflow_and_execution_gate(local_url, tmp_path):
             expect(page.get_by_text("Consecutive candle limit — planned")).to_be_visible()
             expect(page.get_by_role("button", name="Run backtest")).to_be_disabled()
             page.get_by_label("Setup name").fill("Other broker SMA")
-            page.get_by_label("Broker").fill("Other broker")
-            page.get_by_label("Trading pair").fill("BTCUSD")
+            page.get_by_label("Broker", exact=True).fill("Other broker")
+            page.get_by_label("Trading pair", exact=True).fill("BTCUSD")
             page.get_by_label("Algorithm").select_option("simple-moving-average")
             expect(page.get_by_label("Fast window")).to_be_visible()
             expect(page.get_by_label("Max Positions")).to_have_count(0)
@@ -116,8 +116,8 @@ def test_setup_workflow_and_execution_gate(local_url, tmp_path):
             page.get_by_label("Algorithm").select_option("consecutive-limit")
             expect(page.get_by_label("Max Positions")).to_be_visible()
             page.get_by_label("Setup name").fill("Uploaded candles")
-            page.get_by_label("Broker").fill("XP")
-            page.get_by_label("Trading pair").fill("WIN$NBRL")
+            page.get_by_label("Broker", exact=True).fill("XP")
+            page.get_by_label("Trading pair", exact=True).fill("WIN$NBRL")
             page.get_by_label("Start date").fill("2025-01-01")
             page.get_by_label("End date").fill("2025-02-01")
             page.get_by_label("Max Positions").fill("1")
@@ -134,5 +134,94 @@ def test_setup_workflow_and_execution_gate(local_url, tmp_path):
             page.get_by_role("button", name="Sign out").click()
             expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
             assert page.request.get(local_url + "/api/setups").status == 401
+        finally:
+            browser.close()
+
+
+def test_wdo_m4_multiple_setups_and_execution_gate(local_url, tmp_path):
+    provided = os.environ.get("BACKTEST_TEST_WDO_PARQUET")
+    if provided:
+        parquet = provided
+    else:
+        parquet = str(tmp_path / "wdo.parquet")
+        pq.write_table(
+            pa.table(
+                {
+                    "DateTime_UTC": ["2020-01-07T12:00:00Z"],
+                    "open": [4066],
+                    "high": [4067],
+                    "low": [4061],
+                    "close": [4063.5],
+                    "volume": [15576],
+                }
+            ),
+            parquet,
+        )
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE") or None,
+            headless=True,
+        )
+        try:
+            page = browser.new_page()
+            page.goto(local_url)
+            page.get_by_label("Password").fill("test-only-password")
+            page.get_by_role("button", name="Sign in").click()
+            expect(page.get_by_text("Daily open comparison — planned")).to_be_visible()
+            page.get_by_label("Rules broker").fill("XP")
+            page.get_by_label("Rules trading pair").fill("WDO$N")
+            page.get_by_label("Settlement currency (3-letter code)").fill("BRL")
+            page.get_by_label("Price tick size").fill("0.5")
+            page.get_by_label("Value per tick and contract").fill("5")
+            page.get_by_label("Margin per contract").fill("155")
+            page.get_by_label("Round-trip fee per contract").fill("2.50")
+            page.get_by_label("Daily withholding on net profit (%)").fill("1")
+            page.get_by_label("Monthly tax on net profit (%)").fill("20")
+            page.get_by_label("Carry monthly losses forward").select_option("true")
+            page.get_by_label("Carry unused withholding forward").select_option("true")
+            page.get_by_role("button", name="Save or replace rule draft").click()
+            expect(page.get_by_text("XP · WDO$N", exact=True)).to_be_visible()
+            page.get_by_label("Algorithm").select_option("daily-open-comparison")
+            page.get_by_label("Setup name").fill("WDO M4 one contract")
+            page.get_by_label("Broker", exact=True).fill("XP")
+            page.get_by_label("Trading pair", exact=True).fill("WDO$N")
+            page.get_by_label("Initial balance").fill("0")
+            page.get_by_label("Allow negative balance").check()
+            page.get_by_label("HTTPS Parquet URL", exact=True).fill(
+                "https://www.fabiosoares.com/iamt5/WDO$NM4_Consolidated_Enhanced.parquet"
+            )
+            page.get_by_label("Bar duration (minutes)").fill("4")
+            page.get_by_label("Start date").fill("2020-01-07")
+            page.get_by_label("End date").fill("2026-12-04")
+            page.get_by_label("Hard-close time").fill("17:28")
+            page.get_by_role("button", name="Save setup").click()
+            expect(page.get_by_text("WDO M4 one contract", exact=True)).to_be_visible()
+
+            page.get_by_label("Setup name").fill("WDO M4 two contracts")
+            page.get_by_label("Volume", exact=True).fill("2")
+            page.get_by_label("Data source").select_option("upload")
+            page.get_by_label("Parquet file (maximum 100 MiB)").set_input_files(parquet)
+            page.get_by_role("button", name="Save setup").click()
+            expect(page.get_by_text("WDO M4 two contracts", exact=True)).to_be_visible()
+            setups = page.request.get(local_url + "/api/setups").json()
+            assert len(setups) == 2
+            by_name = {record["setup"]["name"]: record["setup"] for record in setups}
+            first = by_name["WDO M4 one contract"]
+            second = by_name["WDO M4 two contracts"]
+            assert first["bar_minutes"] == 4 and first["trading_pair"] == "WDO$N"
+            assert first["source"]["url"].endswith("WDO$NM4_Consolidated_Enhanced.parquet")
+            assert first["initial_balance"] == "0" and first["allow_negative_balance"] is True
+            assert first["parameters"]["hard_close_time"] == "17:28:00"
+            assert first["parameters"]["volume"] == "1"
+            assert second["parameters"]["volume"] == "2"
+            assert second["source"]["kind"] == "upload"
+            rules = page.request.get(local_url + "/api/trading-rules").json()
+            assert len(rules) == 1
+            assert rules[0]["rules"]["round_trip_fee_per_contract"] == "2.50"
+            assert rules[0]["rules"]["carry_unused_withholding"] is True
+            page.reload()
+            expect(page.get_by_text("XP · WDO$N", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Run backtest")).to_be_disabled()
+            assert page.request.post(local_url + "/api/runs").status == 503
         finally:
             browser.close()
