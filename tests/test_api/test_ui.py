@@ -287,8 +287,12 @@ def test_user_runs_uploaded_backtest_and_browses_persisted_result(local_url, tmp
             page.get_by_role("button", name="Load run result").click()
             expect(page.locator("#runs")).to_contain_text("Payoff: 2.80 BRL")
             expect(page.locator("#runs").get_by_role("img")).to_be_visible()
+            expect(page.locator("#runs").get_by_role("heading", name="Orders")).to_be_visible()
             expect(
-                page.locator("#runs").get_by_role("cell", name="3.5", exact=True)
+                page.locator("#runs").get_by_role("heading", name="Position history")
+            ).to_be_visible()
+            expect(
+                page.locator("#runs").get_by_role("cell", name="3.5", exact=True).first
             ).to_be_visible()
             page.reload()
             expect(page.locator("#runs")).to_contain_text("completed")

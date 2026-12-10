@@ -54,7 +54,8 @@
               <label id="upload-field" hidden>Parquet file (maximum 100 MiB) <input name="source_file" type="file" accept=".parquet"></label>
               <div class="grid">
                 <label>Timestamp column <input name="timestamp_column" value="DateTime_UTC" required></label>
-                <label>Bar duration (minutes) <input name="bar_minutes" type="number" value="15" min="1" max="1440" step="1" required></label>
+                <label>Bar duration (minutes) <input name="bar_minutes" type="number" value="1" min="1" max="1440" step="1" required></label>
+                <label>Strategy working timeframe (minutes, optional) <input name="working_timeframe_minutes" type="number" min="1" max="1440" step="1" placeholder="Same as market data"></label>
                 <label>Start date <input name="start_date" type="date" required></label>
                 <label>End date <input name="end_date" type="date" required></label>
                 <label>Trading timezone (IANA) <input name="timezone" value="America/Sao_Paulo" required></label>
@@ -100,6 +101,7 @@
               <label>Value per tick and contract <input name="tick_value" type="number" min="0" step="any" required></label>
               <label>Margin per contract <input name="margin_per_contract" type="number" min="0" step="any" required></label>
               <label>Round-trip fee per contract <input name="round_trip_fee_per_contract" type="number" min="0" step="any" required></label>
+              <label>Allow limit orders <select name="allows_limit_orders"><option value="true" selected>Yes</option><option value="false">No</option></select></label>
               <label>Daily withholding on net profit (%) <input name="daily_withholding_percent" type="number" min="0" max="100" step="any" required></label>
               <label>Monthly tax on net profit (%) <input name="monthly_tax_percent" type="number" min="0" max="100" step="any" required></label>
               <label>Carry monthly losses forward <select name="carry_monthly_losses" required><option value="">Select</option><option value="true">Yes</option><option value="false">No</option></select></label>

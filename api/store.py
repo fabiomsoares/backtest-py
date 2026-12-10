@@ -1,6 +1,7 @@
 """SQLite persistence for local setup drafts."""
 
 import json
+import hashlib
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -27,6 +28,14 @@ class SetupStore:
                     created_at TEXT NOT NULL,
                     setup_json TEXT NOT NULL
                 )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS backtest_setup_versions (
+                    setup_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (setup_id, version)
+                )""")
 
     def save(self, setup: BacktestSetup) -> Dict[str, Any]:
         record = {
@@ -39,7 +48,52 @@ class SetupStore:
                 "INSERT INTO backtest_setups (id, created_at, setup_json) VALUES (?, ?, ?)",
                 (record["id"], record["created_at"], json.dumps(record["setup"])),
             )
+            connection.execute(
+                "INSERT INTO backtest_setup_versions VALUES (?, ?, ?, ?, ?)",
+                (
+                    record["id"],
+                    setup.algorithm_version,
+                    setup.algorithm_source,
+                    hashlib.sha256(setup.algorithm_source.encode("utf-8")).hexdigest(),
+                    record["created_at"],
+                ),
+            )
         return record
+
+    def save_algorithm_source(self, identifier: str, source: str) -> Optional[Dict[str, Any]]:
+        with sqlite3.connect(str(self.path)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT created_at, setup_json FROM backtest_setups WHERE id = ?",
+                (identifier,),
+            ).fetchone()
+            if row is None:
+                return None
+            setup = json.loads(row[1])
+            version = int(setup.get("algorithm_version", 1)) + 1
+            now = datetime.now(timezone.utc).isoformat()
+            setup["algorithm_source"] = source
+            setup["algorithm_version"] = version
+            connection.execute(
+                "UPDATE backtest_setups SET setup_json = ? WHERE id = ?",
+                (json.dumps(setup), identifier),
+            )
+            connection.execute(
+                "INSERT INTO backtest_setup_versions VALUES (?, ?, ?, ?, ?)",
+                (
+                    identifier,
+                    version,
+                    source,
+                    hashlib.sha256(source.encode("utf-8")).hexdigest(),
+                    now,
+                ),
+            )
+        return {
+            "id": identifier,
+            "version": version,
+            "source": source,
+            "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        }
 
     def list(self) -> List[Dict[str, Any]]:
         with sqlite3.connect(str(self.path)) as connection:

@@ -99,11 +99,107 @@ def test_future_bar_close_does_not_change_earlier_fill():
     b = execute(
         [first, bar(start + timedelta(minutes=1), "120", "90")], start + timedelta(minutes=2)
     )
-    assert a["order_history"][0] == b["order_history"][0]
+    assert {
+        key: value
+        for key, value in a["order_history"][0].items()
+        if key not in {"order_id", "position_id"}
+    } == {
+        key: value
+        for key, value in b["order_history"][0].items()
+        if key not in {"order_id", "position_id"}
+    }
     assert a["balance_history"][1] == {
         **b["balance_history"][1],
         "account_id": a["balance_history"][1]["account_id"],
     }
+
+
+def test_dsl_runs_only_on_completed_working_timeframe_bars():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [bar(start + timedelta(minutes=i), "100", "101") for i in range(6)]
+    source = """def on_bar(bar, state):
+    if state.timeframes["5m"].close > state.timeframes["5m"].open and not state.positions:
+        createPosition(size=1, direction=LONG)
+"""
+    account, pair, rules, policy = setup()
+
+    result = run_momentum(
+        bars,
+        account,
+        pair,
+        Decimal("1"),
+        rules,
+        policy,
+        start + timedelta(minutes=7),
+        True,
+        source,
+        5,
+    )
+
+    assert result["order_history"][0]["created_at"] == (start + timedelta(minutes=5)).isoformat()
+    assert result["order_history"][0]["filled_at"] == (start + timedelta(minutes=5)).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("allows_limit_orders", "expected_take_type"),
+    [(True, "LIMIT"), (False, "STOP")],
+)
+def test_dsl_position_protection_uses_stop_first_when_both_levels_trade(
+    allows_limit_orders, expected_take_type
+):
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        BarData(
+            "WIN",
+            TimeFrame(TimeUnit.MINUTE, 1),
+            start,
+            Decimal("100"),
+            Decimal("101"),
+            Decimal("100"),
+            Decimal("101"),
+            Decimal("1"),
+        ),
+        BarData(
+            "WIN",
+            TimeFrame(TimeUnit.MINUTE, 1),
+            start + timedelta(minutes=1),
+            Decimal("100"),
+            Decimal("106"),
+            Decimal("94"),
+            Decimal("100"),
+            Decimal("1"),
+        ),
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close > bar.open and not state.positions:
+        createPosition(size=1, direction=LONG, stop=95, take=105)
+"""
+    account, pair, rules, policy = setup()
+    rules = LinearExecutionRules(
+        rules.tick_size,
+        rules.tick_value,
+        rules.margin_per_contract,
+        rules.round_trip_fee_per_contract,
+        allows_limit_orders,
+    )
+
+    result = run_momentum(
+        bars,
+        account,
+        pair,
+        Decimal("1"),
+        rules,
+        policy,
+        start + timedelta(minutes=3),
+        True,
+        source,
+    )
+
+    assert result["trades"][0]["reason"] == "stop_loss"
+    assert result["trades"][0]["exit_price"] == "95"
+    assert result["position_history"][0]["stop_order_type"] == "STOP"
+    assert result["position_history"][0]["take_profit_order_type"] == expected_take_type
+    assert result["position_history"][-1]["status"] == "CLOSED"
 
 
 def test_settlement_during_gap_changes_cash_once_before_later_trades():

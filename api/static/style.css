@@ -13,6 +13,7 @@ p { line-height: 1.5; }
 .login { max-width: 440px; margin: 32px auto; }
 .toolbar { display: flex; justify-content: flex-end; margin-top: 20px; }
 .result-panel { margin-top: 20px; }
+.editor-panel { margin-top: 24px; }
 #algorithm { border: 1px solid #d6e0e1; padding: 14px; margin-bottom: 24px; border-radius: 6px; }
 #algorithm .algorithm-item { border-bottom: 1px solid #d6e0e1; padding: 8px 0; }
 #algorithm .algorithm-item:last-child { border-bottom: 0; }
@@ -24,7 +25,9 @@ label { display: grid; gap: 6px; margin-bottom: 12px; font-size: .9rem; font-wei
 .checkbox { display: flex; align-items: center; gap: 8px; }
 .checkbox input { width: auto; }
 input, select { width: 100%; padding: 10px; border: 1px solid #9cadb1; border-radius: 4px; font: inherit; }
+textarea { width: 100%; margin: 8px 0 16px; padding: 12px; border: 1px solid #9cadb1; border-radius: 4px; font: 14px/1.5 ui-monospace, monospace; }
 input:focus-visible, select:focus-visible, button:focus-visible { outline: 3px solid #53bba5; outline-offset: 2px; }
+textarea:focus-visible { outline: 3px solid #53bba5; outline-offset: 2px; }
 button { padding: 10px 16px; border: 0; border-radius: 4px; background: #126554; color: white; font: inherit; font-weight: 700; cursor: pointer; }
 button:disabled { background: #d7ddde; color: #526267; cursor: not-allowed; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }

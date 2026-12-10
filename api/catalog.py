@@ -101,6 +101,20 @@ DETAILS = {
     "daily-open-comparison": ("Daily open comparison", "planned"),
 }
 
+DEFAULT_SOURCES = {
+    "simple-moving-average": "def on_bar(bar, state):\n    pass\n",
+    "two-candle-limit": "def on_bar(bar, state):\n    pass\n",
+    "one-bar-momentum": (
+        "def on_bar(bar, state):\n"
+        "    if state.positions:\n"
+        "        closePosition(positionId=state.positions[0].id, size=state.parameters['volume'])\n"
+        "    elif bar.close > bar.open:\n"
+        "        createPosition(size=state.parameters['volume'], direction=LONG)\n"
+    ),
+    "consecutive-limit": "def on_bar(bar, state):\n    pass\n",
+    "daily-open-comparison": "def on_bar(bar, state):\n    pass\n",
+}
+
 
 def algorithms():
     return [
@@ -110,6 +124,7 @@ def algorithms():
             "status": DETAILS[identifier][1],
             "executable": identifier == "one-bar-momentum",
             "parameters": parameter_model.model_json_schema(),
+            "default_source": DEFAULT_SOURCES[identifier],
         }
         for identifier, parameter_model in PARAMETERS.items()
     ]

@@ -11,7 +11,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from api.catalog import PARAMETERS
+from api.catalog import DEFAULT_SOURCES, PARAMETERS
+from backtest.strategies.dsl import AlgorithmDSL
 
 if sys.version_info < (3, 9):
     from backports.zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -75,6 +76,7 @@ class LinearTradingRulesDraft(BaseModel):
     tick_value: Decimal = Field(gt=0, allow_inf_nan=False)
     margin_per_contract: Decimal = Field(ge=0, allow_inf_nan=False)
     round_trip_fee_per_contract: Decimal = Field(ge=0, allow_inf_nan=False)
+    allows_limit_orders: bool = Field(default=True, strict=True)
     daily_withholding_percent: Decimal = Field(ge=0, le=100, allow_inf_nan=False)
     monthly_tax_percent: Decimal = Field(ge=0, le=100, allow_inf_nan=False)
     carry_monthly_losses: bool = Field(strict=True)
@@ -91,12 +93,15 @@ class BacktestSetup(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str = Field(min_length=1, max_length=100)
     algorithm: str = Field(min_length=1, max_length=100)
+    algorithm_source: Optional[str] = Field(default=None, max_length=32000)
+    algorithm_version: int = Field(default=1, ge=1)
+    working_timeframe_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
     parameters: Dict[str, Any]
     broker: str = Field(min_length=1, max_length=100)
     trading_pair: str = Field(min_length=1, max_length=100)
     source: DataSource
     timestamp_column: str = Field(default="DateTime_UTC", min_length=1, max_length=100)
-    bar_minutes: int = Field(default=15, ge=1, le=1440)
+    bar_minutes: int = Field(default=1, ge=1, le=1440)
     start_date: date
     end_date: date
     timezone: str = Field(default="America/Sao_Paulo", min_length=1, max_length=100)
@@ -109,6 +114,20 @@ class BacktestSetup(BaseModel):
         if parameter_model is None:
             raise ValueError("unknown or untrusted algorithm")
         self.parameters = parameter_model.model_validate(self.parameters).model_dump(mode="json")
+        if self.algorithm_source is None:
+            self.algorithm_source = DEFAULT_SOURCES[self.algorithm]
+        program = AlgorithmDSL(self.algorithm_source)
+        if (
+            self.working_timeframe_minutes is not None
+            and self.working_timeframe_minutes % self.bar_minutes
+        ):
+            raise ValueError("working timeframe must be a multiple of the market data timeframe")
+        for minutes in program.timeframe_references.values():
+            if minutes > 1440 or minutes % self.bar_minutes:
+                raise ValueError(
+                    "referenced timeframes must be no more than 1440 minutes and "
+                    "multiples of the market data timeframe"
+                )
         if self.start_date > self.end_date:
             raise ValueError("start date must not be after end date")
         try:
@@ -116,6 +135,11 @@ class BacktestSetup(BaseModel):
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError("timezone must be a valid IANA timezone") from exc
         return self
+
+
+class AlgorithmSourceUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+    source: str = Field(min_length=1, max_length=32000)
 
 
 class ParameterRange(BaseModel):

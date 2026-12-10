@@ -16,15 +16,18 @@ from fastapi.staticfiles import StaticFiles
 from api.auth import LocalAuth, LoginRateLimitError, SESSION_SECONDS
 from api.catalog import algorithms as algorithm_catalog
 from api.models.schemas import (
+    AlgorithmSourceUpdate,
     BacktestSetup,
     LinearTradingRulesDraft,
     LoginRequest,
     OptimizationDraft,
     RunRequest,
 )
+from api.catalog import DEFAULT_SOURCES
 from api.results import ResultReader
 from api.run_service import RunService
 from api.store import OptimizationStore, SetupStore, TradingRulesStore
+from backtest.strategies.dsl import AlgorithmDSL, DSLValidationError
 from api.uploads import UploadStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -89,13 +92,18 @@ def create_app(database_path: Path) -> FastAPI:
             token = request.cookies.get("backtest_session", "")
             if not request.app.state.auth.authenticated(token):
                 return JSONResponse({"detail": "Authentication required"}, status_code=401)
-        if request.method == "POST" and request.url.path in (
-            "/api/setups",
-            "/api/auth/login",
-            "/api/trading-rules",
-            "/api/optimizations",
-            "/api/runs",
-        ):
+        if (
+            request.method in ("POST", "PUT")
+            and request.url.path
+            in (
+                "/api/setups",
+                "/api/auth/login",
+                "/api/trading-rules",
+                "/api/optimizations",
+                "/api/runs",
+                "/api/algorithms/validate",
+            )
+        ) or (request.method == "PUT" and request.url.path.endswith("/algorithm")):
             content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
                 return JSONResponse({"detail": "JSON content required"}, status_code=415)
@@ -143,9 +151,46 @@ def create_app(database_path: Path) -> FastAPI:
     def algorithms():
         return algorithm_catalog()
 
+    @app.post("/api/algorithms/validate")
+    def validate_algorithm_source(update: AlgorithmSourceUpdate):
+        try:
+            return AlgorithmDSL.validate(update.source)
+        except DSLValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.get("/api/setups")
     def list_setups(request: Request):
         return request.app.state.store.list()
+
+    @app.get("/api/setups/{identifier}")
+    def get_setup(identifier: str, request: Request):
+        record = request.app.state.store.get(identifier)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Backtest setup not found")
+        return record
+
+    @app.get("/api/setups/{identifier}/algorithm")
+    def get_setup_algorithm(identifier: str, request: Request):
+        record = request.app.state.store.get(identifier)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Backtest setup not found")
+        setup = record["setup"]
+        return {
+            "id": identifier,
+            "version": setup.get("algorithm_version", 1),
+            "source": setup.get("algorithm_source") or DEFAULT_SOURCES[setup["algorithm"]],
+        }
+
+    @app.put("/api/setups/{identifier}/algorithm")
+    def save_setup_algorithm(identifier: str, update: AlgorithmSourceUpdate, request: Request):
+        try:
+            validation = AlgorithmDSL.validate(update.source)
+        except DSLValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        record = request.app.state.store.save_algorithm_source(identifier, update.source)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Backtest setup not found")
+        return {**record, "validation": validation}
 
     @app.get("/api/trading-rules")
     def trading_rules(request: Request):
@@ -245,6 +290,10 @@ def create_app(database_path: Path) -> FastAPI:
     @app.get("/", include_in_schema=False)
     def index():
         return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/algorithm-editor", include_in_schema=False)
+    def algorithm_editor():
+        return FileResponse(STATIC_DIR / "algorithm.html")
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     return app

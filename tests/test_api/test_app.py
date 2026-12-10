@@ -78,7 +78,24 @@ def test_setup_persists_across_application_restarts(tmp_path, setup_data):
             assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
         saved = response.json()
         assert saved["setup"]["source"]["url"] == setup_data["source"]["url"]
-        assert saved["setup"]["bar_minutes"] == 15
+        assert saved["setup"]["bar_minutes"] == 1
+        algorithm = client.get("/api/setups/{}/algorithm".format(saved["id"]))
+        assert algorithm.status_code == 200
+        assert algorithm.json()["version"] == 1
+        source = "def on_bar(bar, state):\n    if bar.close > bar.open:\n        createPosition(size=1, direction=LONG)\n"
+        invalid = client.put(
+            "/api/setups/{}/algorithm".format(saved["id"]),
+            json={"source": "import os"},
+        )
+        assert invalid.status_code == 422
+        updated = client.put(
+            "/api/setups/{}/algorithm".format(saved["id"]),
+            json={"source": source},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["version"] == 2
+        assert client.get("/api/setups/{}/algorithm".format(saved["id"])).json()["source"] == source
+        saved = client.get("/api/setups/{}".format(saved["id"])).json()
     with client_for(path) as client:
         login(client)
         assert client.get("/api/setups").json() == [saved]
@@ -95,6 +112,15 @@ def test_setup_persists_across_application_restarts(tmp_path, setup_data):
         {"source": {"kind": "url", "url": "https://example.com/file#fragment"}},
         {"start_date": "2025-03-01"},
         {"timezone": "Not/A_Real_Zone"},
+        {"bar_minutes": 4, "working_timeframe_minutes": 5},
+        {
+            "bar_minutes": 4,
+            "algorithm_source": (
+                "def on_bar(bar, state):\n"
+                '    if state.timeframes["5m"].close > bar.close:\n'
+                "        pass\n"
+            ),
+        },
         {"algorithm": "__import__('os')"},
         {
             "parameters": {
@@ -324,6 +350,7 @@ def test_linear_rule_drafts_persist_replace_and_validate(tmp_path):
         "tick_value": "5",
         "margin_per_contract": "155",
         "round_trip_fee_per_contract": "2.50",
+        "allows_limit_orders": False,
         "daily_withholding_percent": "1",
         "monthly_tax_percent": "20",
         "carry_monthly_losses": True,
@@ -352,6 +379,7 @@ def test_linear_rule_drafts_persist_replace_and_validate(tmp_path):
             {"monthly_tax_percent": "101"},
             {"round_trip_fee_per_contract": "-1"},
             {"carry_unused_withholding": "true"},
+            {"allows_limit_orders": "false"},
             {"tax_rounding": "floor"},
             {"currency_places": True},
         ):
@@ -511,6 +539,8 @@ def test_causal_run_is_persisted_with_setup_rules_tax_and_equity(tmp_path, setup
         assert record["status"] == "completed", record
         result = record["result"]
         assert result["payoff"] == "2.80"
+        assert result["setup"]["algorithm_version"] == 1
+        assert len(result["algorithm_source_sha256"]) == 64
         assert result["trades"][0]["entry_price"] == "120"
         assert result["trades"][0]["exit_price"] == "140"
         assert result["balance_history"][-1]["equity"] == "2.80"

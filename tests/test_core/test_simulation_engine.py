@@ -504,6 +504,14 @@ def test_two_candle_limit_signals_fill_next_bar_and_exit_at_target(
     assert result.payoff == Decimal("1.485")
 
 
+def test_limit_order_respects_trading_rule_capability() -> None:
+    context = two_candle_context([(100, 103, 99, 102), (102, 105, 98, 104), (112, 113, 98, 110)])
+    context.trading_rules = [replace(context.trading_rules[0], allows_limit_orders=False)]
+
+    with pytest.raises(ValueError, match="limit orders are forbidden"):
+        SimulationEngine(context).run()
+
+
 def test_limit_expiry_ignores_later_touches_and_counts_subsequent_candles() -> None:
     context = two_candle_context(
         [

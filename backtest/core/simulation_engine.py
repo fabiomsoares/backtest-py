@@ -16,6 +16,7 @@ from backtest.models.simulation import (
     AlgorithmState,
     BalanceSnapshot,
     PendingOrderSnapshot,
+    OrderType,
     PositionMode,
     PositionSnapshot,
     SimulationContext,
@@ -269,6 +270,16 @@ class SimulationEngine:
     ) -> None:
         if action.action_type == ActionType.OPEN:
             if action.limit_price is not None:
+                order_type = action.order_type or OrderType.LIMIT
+                if order_type != OrderType.LIMIT:
+                    raise ValueError(
+                        "{} orders are not supported by the simulation engine".format(
+                            order_type.value
+                        )
+                    )
+                rules = self._require_rules(binding.broker_id, binding.pair_code)
+                if not rules.allows_limit_orders:
+                    raise ValueError("limit orders are forbidden by trading rules")
                 self._submit_limit_order(binding, action, timestamp)
             else:
                 self._open_position(binding, action, bar, timestamp)
@@ -1102,7 +1113,10 @@ class SimulationEngine:
                         for timeframe in sorted(
                             {bar.timeframe for bar in ordered},
                             key=lambda frame: (
-                                frame.unit.value, frame.multiplier, frame.offset, frame.code
+                                frame.unit.value,
+                                frame.multiplier,
+                                frame.offset,
+                                frame.code,
                             ),
                         )
                     ],

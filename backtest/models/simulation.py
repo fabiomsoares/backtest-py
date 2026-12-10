@@ -28,6 +28,15 @@ class ActionType(Enum):
     CANCEL = "CANCEL"
 
 
+class OrderType(str, Enum):
+    """Execution behavior for a priced order action."""
+
+    MARKET = "MARKET"
+    LIMIT = "LIMIT"
+    STOP = "STOP"
+    LIMITSTOP = "LIMITSTOP"
+
+
 @dataclass(frozen=True)
 class Parameter:
     """A named algorithm parameter."""
@@ -54,6 +63,7 @@ class TradingAction:
     limit_price: Optional[Decimal] = None
     order_id: Optional[UUID] = None
     expires_after_bars: Optional[int] = None
+    order_type: Optional[OrderType] = None
 
     def __post_init__(self) -> None:
         if self.side not in (-1, 1):
@@ -66,6 +76,10 @@ class TradingAction:
             value = getattr(self, name)
             if value is not None and (not value.is_finite() or value <= 0):
                 raise ValueError("{} must be finite and positive".format(name))
+        if self.order_type is not None and not isinstance(self.order_type, OrderType):
+            raise ValueError("order_type must be an OrderType")
+        if self.order_type not in (None, OrderType.MARKET) and self.limit_price is None:
+            raise ValueError("priced order types require a limit_price")
         if self.expires_after_bars is not None:
             if (
                 not isinstance(self.expires_after_bars, int)
@@ -153,6 +167,8 @@ class AlgorithmState:
     positions: Tuple[PositionSnapshot, ...]
     parameters: Mapping[str, Any]
     pending_orders: Tuple[PendingOrderSnapshot, ...] = ()
+    timeframes: Mapping[str, BarData] = field(default_factory=dict)
+    partial_timeframes: Mapping[str, BarData] = field(default_factory=dict)
 
 
 class Algorithm:

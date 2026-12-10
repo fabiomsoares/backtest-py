@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Algorithm editor · Backtest workspace</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/algorithm.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="shell">
+      <p class="eyebrow">LOCAL WORKSPACE</p>
+      <h1 id="page-title">Algorithm editor</h1>
+      <p>Restricted Python-like strategy DSL. Source is validated and never executed as Python.</p>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="panel editor-panel">
+      <p><a href="/">Back to workspace</a></p>
+      <p id="version" role="status">Loading algorithm…</p>
+      <label for="source">Algorithm source</label>
+      <textarea id="source" rows="24" spellcheck="false" aria-label="Algorithm source"></textarea>
+      <div class="actions">
+        <button id="validate" type="button">Validate</button>
+        <button id="save" type="button">Save new version</button>
+      </div>
+      <pre id="editor-message" role="status" aria-live="polite"></pre>
+    </section>
+  </main>
+</body>
+</html>

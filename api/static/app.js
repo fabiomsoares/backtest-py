@@ -194,6 +194,9 @@ async function loadSetups() {
       name.textContent = record.setup.name;
       const detail = document.createElement("pre");
       detail.textContent = JSON.stringify(record.setup, null, 2);
+      const editAlgorithm = document.createElement("a");
+      editAlgorithm.href = `/algorithm-editor?setup_id=${encodeURIComponent(record.id)}`;
+      editAlgorithm.textContent = "View or edit algorithm";
       const run = document.createElement("button");
       run.type = "button";
       run.textContent = "Run backtest";
@@ -216,7 +219,7 @@ async function loadSetups() {
           run.disabled = false;
         }
       });
-      card.append(name, run, detail);
+      card.append(name, editAlgorithm, run, detail);
       setupList.append(card);
     }
   } catch (error) {
@@ -494,9 +497,59 @@ function renderTrades(parent, trades) {
   appendPage();
 }
 
+function renderHistoryTable(parent, title, records, columns) {
+  addText(parent, "h4", title);
+  if (!Array.isArray(records) || !records.length) {
+    addText(parent, "p", `No ${title.toLowerCase()} were saved for this result.`);
+    return;
+  }
+  const wrapper = document.createElement("div");
+  wrapper.className = "table-scroll";
+  const table = document.createElement("table");
+  const header = document.createElement("tr");
+  for (const [label] of columns) addText(header, "th", label);
+  const thead = document.createElement("thead");
+  thead.append(header);
+  table.append(thead);
+  const body = document.createElement("tbody");
+  table.append(body);
+  wrapper.append(table);
+  parent.append(wrapper);
+  const more = addText(parent, "button", `Show more ${title.toLowerCase()}`);
+  more.type = "button";
+  let offset = 0;
+  function appendPage() {
+    for (const record of records.slice(offset, offset + 100)) {
+      const row = document.createElement("tr");
+      for (const [, key] of columns) {
+        const value = record?.[key];
+        addText(row, "td", value === null || value === undefined ? "—" : String(value));
+      }
+      body.append(row);
+    }
+    offset += 100;
+    more.hidden = offset >= records.length;
+  }
+  more.addEventListener("click", appendPage);
+  appendPage();
+}
+
 function renderResult(parent, result) {
   renderBalanceHistory(parent, result.balance_history);
   renderTrades(parent, result.trades);
+  renderHistoryTable(parent, "Orders", result.order_history, [
+    ["Created", "created_at"], ["Action", "action"], ["Size", "size"],
+    ["Direction", "direction"], ["Status", "status"], ["Position", "position_id"],
+    ["Checked", "checked_at"], ["Fill price", "price"], ["Filled", "filled_at"],
+  ]);
+  renderHistoryTable(parent, "Position history", result.position_history, [
+    ["Timestamp", "timestamp"], ["Position", "position_id"], ["Status", "status"],
+    ["Signed size", "signed_volume"], ["Entry", "entry_price"],
+    ["Mark", "current_price"], ["Unrealized P&L", "unrealized_pnl"],
+    ["Realized P&L", "realized_pnl"], ["Stop", "stop_loss"],
+    ["Stop order", "stop_order_type"], ["Take", "take_profit"],
+    ["Take order", "take_profit_order_type"],
+  ]);
   addText(parent, "p", "OHLC charts and signal debugging are not implemented for saved results; historical records lack market data and decision snapshots.");
 }
 
@@ -635,6 +688,7 @@ rulesForm.addEventListener("submit", async event => {
     const rules = Object.fromEntries(new FormData(rulesForm).entries());
     rules.carry_monthly_losses = rules.carry_monthly_losses === "true";
     rules.carry_unused_withholding = rules.carry_unused_withholding === "true";
+    rules.allows_limit_orders = rules.allows_limit_orders === "true";
     for (const name of ["tax_settlement", "partial_month_settlement", "tax_rounding", "currency_places"]) {
       if (rules[name] === "") delete rules[name];
     }
@@ -663,6 +717,12 @@ form.addEventListener("submit", async event => {
   try {
     const setup = Object.fromEntries(new FormData(form).entries());
     setup.allow_negative_balance = form.elements.allow_negative_balance.checked;
+    setup.bar_minutes = Number(setup.bar_minutes);
+    if (setup.working_timeframe_minutes === "") {
+      delete setup.working_timeframe_minutes;
+    } else {
+      setup.working_timeframe_minutes = Number(setup.working_timeframe_minutes);
+    }
     setup.parameters = {};
     for (const input of document.querySelectorAll("#parameters input")) {
       if (input.value !== "") setup.parameters[input.dataset.parameter] = input.value;

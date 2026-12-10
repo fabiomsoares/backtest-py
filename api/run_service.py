@@ -1,6 +1,7 @@
 """Persisted background execution for the limited causal workspace runner."""
 
 import json
+import hashlib
 import logging
 import os
 import sqlite3
@@ -157,6 +158,7 @@ class RunService:
                 rules.tick_value,
                 rules.margin_per_contract,
                 rules.round_trip_fee_per_contract,
+                rules.allows_limit_orders,
             )
             if rules.currency_places is None:
                 raise ValueError("Currency precision is required")
@@ -177,10 +179,15 @@ class RunService:
                 policy,
                 end,
                 setup.allow_negative_balance,
+                setup.algorithm_source,
+                setup.working_timeframe_minutes,
             )
             result["setup"] = setup.model_dump(mode="json")
             result["rules"] = rules.model_dump(mode="json")
             result["source_sha256"] = digest
+            result["algorithm_source_sha256"] = hashlib.sha256(
+                setup.algorithm_source.encode("utf-8")
+            ).hexdigest()
             result["bars"] = len(bars)
             with sqlite3.connect(str(self.path)) as connection:
                 updated = connection.execute(
