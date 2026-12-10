@@ -129,8 +129,20 @@ def test_setup_workflow_and_execution_gate(local_url, tmp_path):
             expect(page.locator("#login-message")).to_contain_text("Invalid password")
             page.get_by_label("Password").fill("test-only-password")
             page.get_by_role("button", name="Sign in").click()
-            expect(page.get_by_text("Consecutive candle limit — planned")).to_be_visible()
-            expect(page.get_by_text("One-bar momentum — implemented")).to_be_visible()
+            consecutive = page.locator("#algorithm details").filter(
+                has_text="Consecutive candle limit — planned"
+            )
+            expect(consecutive).to_be_visible()
+            one_bar = page.locator("#algorithm details").filter(
+                has_text="One-bar momentum — implemented"
+            )
+            expect(one_bar).to_be_visible()
+            expect(page.locator("#algorithm pre")).to_have_count(5)
+            consecutive.locator("summary").click()
+            expect(consecutive.locator("pre")).to_be_visible()
+            expect(consecutive.locator("pre")).to_contain_text("not been defined")
+            one_bar.locator("summary").click()
+            expect(one_bar.locator("pre")).to_contain_text("Open a long position")
             expect(page.locator("#setups button")).to_have_count(0)
             page.get_by_label("Setup name").fill("Other broker SMA")
             page.get_by_label("Broker", exact=True).fill("Other broker")

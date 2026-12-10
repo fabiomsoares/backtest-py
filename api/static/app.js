@@ -19,6 +19,46 @@ const algorithmSelect = form.elements.algorithm;
 const sourceSelect = form.elements.source_kind;
 const moreResults = document.querySelector("#more-results");
 const moreRuns = document.querySelector("#more-runs");
+const algorithmPseudocode = {
+  "simple-moving-average": `For each completed bar:
+  Add the close price to the price history.
+  Once enough closes are available, calculate the fast and slow moving averages.
+  If the fast average crosses above the slow average and no position is open:
+    Open a long position.
+  If the fast average crosses below the slow average and a position is open:
+    Close the position.`,
+  "two-candle-limit": `For each bar:
+  If fewer than two bars are available, or a matching order/position is active:
+    Do nothing.
+  If the last two bars both closed above their opens:
+    Set direction to long.
+  Else if both bars closed below their opens:
+    Set direction to short.
+  Else:
+    Do nothing.
+  Place a limit order offset from the current close in the pullback direction.
+  Attach the configured stop-loss, take-profit, and expiry.`,
+  "one-bar-momentum": `For each completed bar:
+  If a position is already open:
+    Close it.
+  Else if the bar closed above its open:
+    Open a long position.
+  Else:
+    Do nothing.
+  Execute market actions at the next available bar open.`,
+  "consecutive-limit": `This algorithm is planned; its entry and exit rules have not been defined.
+The configured parameters describe session times, consecutive bars, order levels,
+position limits, and daily win/loss limits, but there is no executable logic yet.`,
+  "daily-open-comparison": `For each trading day:
+  Record the day's first open.
+  At the configured decision time, compare the last completed close with that open.
+  If the close is higher, enter long at the first available bar open at or after decision time.
+  If the close is lower, enter short at that open.
+  If they are equal, do not trade.
+  Close the position at the first available bar open at or after hard-close time.
+
+Planned behavior; this algorithm is not available to run yet.`
+};
 let catalog = [];
 let savedSetups = [];
 let uploadedFile = null;
@@ -102,8 +142,13 @@ async function loadAlgorithms() {
     container.replaceChildren();
     algorithmSelect.replaceChildren();
     for (const algorithm of catalog) {
-      const item = document.createElement("p");
-      item.textContent = `${algorithm.name} — ${algorithm.status}; ${algorithm.executable ? "available to run" : "not available to run"}`;
+      const item = document.createElement("details");
+      item.className = "algorithm-item";
+      const summary = document.createElement("summary");
+      summary.textContent = `${algorithm.name} — ${algorithm.status}; ${algorithm.executable ? "available to run" : "not available to run"}`;
+      const pseudocode = document.createElement("pre");
+      pseudocode.textContent = algorithmPseudocode[algorithm.id] || "Pseudocode is not available.";
+      item.append(summary, pseudocode);
       container.append(item);
       const option = document.createElement("option");
       option.value = algorithm.id;
