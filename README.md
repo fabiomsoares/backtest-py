@@ -160,12 +160,43 @@ jobs as interrupted rather than resuming them.
 Inputs must be Parquet files with unique OHLCV and timestamp columns, aware
 timestamps and chronological non-overlapping bars. The bar timestamp is its
 start; the provided duration must match the source. Uploads and downloads are
-limited to 100 MiB, 250,000 rows and 256 MiB of uncompressed Parquet data.
+limited to 100 MiB, 300,000 rows and 256 MiB of uncompressed Parquet data.
 Backtest periods are limited to 18,300 days. HTTPS downloads reject private or
 non-public addresses and revalidate redirects; URLs are stored in plaintext,
 so do not put credentials in them. Uploaded files are stored beside the
 workspace database. New databases and uploads use private POSIX permissions;
 existing files keep their current permissions.
+
+### WIN$N M5-to-M15 smoke test
+
+The public [WIN$N M5 consolidated Parquet file](https://www.fabiosoares.com/iamt5/WIN%24NM5_Consolidated_Enhanced.parquet)
+was verified with `DateTime_UTC` (UTC-aware timestamps) and OHLCV columns. It
+contains 272,211 chronologically ordered rows from 2015-05-12 through
+2026-12-04, so it fits the workspace's bounded input limits. To exercise the
+real web runner with the one-bar momentum algorithm:
+
+1. Save XP trading rules for `WIN$N` with tick size `5`, tick value `1` BRL,
+   margin `155` BRL per contract, and round-trip fee `0.50` BRL. Complete the
+   tax settings as in the existing rule draft.
+2. Save a setup with pair `WIN$N`, algorithm **One-bar momentum**, data URL
+   `https://www.fabiosoares.com/iamt5/WIN$NM5_Consolidated_Enhanced.parquet`,
+   timestamp column `DateTime_UTC`, market bar duration `5` minutes, strategy
+   working timeframe `15` minutes, timezone `America/Sao_Paulo`, and dates
+   `2026-12-01` through `2026-12-04`.
+3. Run it from **Workspace runs** and load the result to inspect the wealth
+   chart, orders, position history, trades, and payoff.
+
+Restart any workspace process that predates `working_timeframe_minutes` before
+creating this setup; older running servers reject that field.
+
+[`examples/win_m5_m15_smoke_colab.ipynb`](examples/win_m5_m15_smoke_colab.ipynb)
+repeats this case in Colab. It installs the `development-refactor` branch from
+GitHub by default; change `GIT_REF` to a published branch, tag, or commit as
+needed. Push the changes to that ref first—Colab cannot access local,
+uncommitted edits. The notebook uses the same validated Parquet loader and
+causal runner as the web workspace. This smoke test covers only one-bar
+momentum and does not validate the still-unsupported split, partial, or
+resting-order workflows.
 
 The workspace uses a restricted Python-like DSL interpreted without `exec`.
 Its entry point is `def on_bar(bar, state):`; unsupported Python syntax is

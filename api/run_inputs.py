@@ -20,7 +20,7 @@ from api.uploads import MAX_UPLOAD_BYTES, UploadStore
 from backtest.data.parquet import load_parquet_bars
 from backtest.models.market_data import TimeFrame, TimeUnit
 
-MAX_ROWS = 250_000
+MAX_ROWS = 300_000
 MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 DOWNLOAD_SECONDS = 120
 
@@ -133,7 +133,7 @@ def load_run_bars(setup: BacktestSetup, path: Path):
             raise ValueError("Parquet requires unique timestamp and OHLCV columns")
         metadata = parquet.metadata
         if metadata.num_rows > MAX_ROWS:
-            raise ValueError("Parquet exceeds the 250,000 row limit")
+            raise ValueError("Parquet exceeds the 300,000 row limit")
         if (
             sum(metadata.row_group(i).total_byte_size for i in range(metadata.num_row_groups))
             > MAX_UNCOMPRESSED_BYTES
