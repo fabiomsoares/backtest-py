@@ -80,6 +80,41 @@ def test_open_position_and_partial_month_tax_remain_unsettled():
     assert result["tax_settlements"] == []
 
 
+def test_position_history_marks_previous_close_before_next_open_fill():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "110"),
+        bar(start + timedelta(minutes=1), "120", "130"),
+        bar(start + timedelta(minutes=2), "140", "150"),
+    ]
+
+    result = execute(bars, start + timedelta(minutes=3))
+    history = result["position_history"]
+
+    assert [row["status"] for row in history] == ["OPEN", "OPEN", "CLOSED"]
+    assert [row["timestamp"] for row in history] == [
+        (start + timedelta(minutes=1)).isoformat(),
+        (start + timedelta(minutes=2)).isoformat(),
+        (start + timedelta(minutes=2)).isoformat(),
+    ]
+    assert [row["current_price"] for row in history] == ["120", "130", "140"]
+    assert history[1]["unrealized_pnl"] == "2"
+    assert len({row["position_id"] for row in history}) == 1
+
+
+def test_position_history_records_one_open_when_next_bar_follows_gap():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [bar(start, "100", "110"), bar(start + timedelta(minutes=3), "120", "130")]
+
+    result = execute(bars, start + timedelta(minutes=4))
+    history = result["position_history"]
+
+    assert [(row["timestamp"], row["status"], row["current_price"]) for row in history] == [
+        ((start + timedelta(minutes=3)).isoformat(), "OPEN", "120"),
+        ((start + timedelta(minutes=4)).isoformat(), "OPEN", "130"),
+    ]
+
+
 def test_zero_balance_rejects_margin_unless_negative_allowed():
     start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
     bars = [bar(start, "100", "110"), bar(start + timedelta(minutes=1), "120", "130")]

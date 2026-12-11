@@ -299,6 +299,28 @@ def run_momentum(
                         "direction": pending.side,
                     }
                 )
+        if moment.closes and position:
+            positions.append(
+                {
+                    "timestamp": moment.timestamp.isoformat(),
+                    "position_id": str(position["id"]),
+                    "status": "OPEN",
+                    "signed_volume": str(position["volume"] * position["side"]),
+                    "entry_price": str(position["entry_price"]),
+                    "current_price": str(last_price),
+                    "unrealized_pnl": str(values()[1]),
+                    "stop_loss": str(position["stop_loss"]) if position["stop_loss"] else None,
+                    "take_profit": (
+                        str(position["take_profit"]) if position["take_profit"] else None
+                    ),
+                    "stop_order_type": ("STOP" if position["stop_loss"] is not None else None),
+                    "take_profit_order_type": (
+                        position["take_profit_order_type"]
+                        if position["take_profit"] is not None
+                        else None
+                    ),
+                }
+            )
         for _ in moment.scheduled:
             for settlement in ledger.advance(moment.timestamp):
                 debit = (
@@ -454,29 +476,6 @@ def run_momentum(
                 if order["status"] == "filled":
                     order["filled_at"] = moment.timestamp.isoformat()
                 pending = None
-        for event in moment.closes:
-            if position:
-                positions.append(
-                    {
-                        "timestamp": moment.timestamp.isoformat(),
-                        "position_id": str(position["id"]),
-                        "status": "OPEN",
-                        "signed_volume": str(position["volume"] * position["side"]),
-                        "entry_price": str(position["entry_price"]),
-                        "current_price": str(last_price),
-                        "unrealized_pnl": str(values()[1]),
-                        "stop_loss": str(position["stop_loss"]) if position["stop_loss"] else None,
-                        "take_profit": (
-                            str(position["take_profit"]) if position["take_profit"] else None
-                        ),
-                        "stop_order_type": ("STOP" if position["stop_loss"] is not None else None),
-                        "take_profit_order_type": (
-                            position["take_profit_order_type"]
-                            if position["take_profit"] is not None
-                            else None
-                        ),
-                    }
-                )
         record_balance(moment.timestamp)
     algorithm.on_end()
     snapshot = ledger.snapshot()

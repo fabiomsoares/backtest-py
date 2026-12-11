@@ -217,6 +217,9 @@ order status records, position marks and unrealized P&L in the run's JSON
 snapshot; it does not create separate normalized order/position tables. No
 slippage, spread or automatic liquidation is modeled. When negative balances
 are not allowed, entries lacking available margin are rejected.
+Market positions are recorded as open when filled; subsequent bar-close marks
+precede any next-open execution at the same timestamp. Existing run snapshots
+are not rewritten; rerun a backtest to generate corrected position history.
 
 In the DSL, `price=None` means market and ignores `limit`; a priced action must
 specify `limit=LIMIT`, `STOP` or `LIMITSTOP`. Trading rules include an
