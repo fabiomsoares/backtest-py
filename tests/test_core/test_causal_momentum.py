@@ -15,6 +15,7 @@ from backtest.models.financial_entities import (
     TradingPair,
 )
 from backtest.models.market_data import BarData, TimeFrame, TimeUnit
+from backtest.models.simulation import PositionMode
 
 
 def setup():
@@ -78,6 +79,41 @@ def test_open_position_and_partial_month_tax_remain_unsettled():
     assert result["trades"] == []
     assert result["payoff"] == "2"
     assert result["tax_settlements"] == []
+
+
+def test_exit_at_day_boundary_settles_earlier_profit_once():
+    start = datetime(2025, 1, 2, 23, 56, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        bar(start + timedelta(minutes=1), "100", "102"),
+        bar(start + timedelta(minutes=2), "110", "103"),
+        BarData(
+            "WIN",
+            TimeFrame(TimeUnit.MINUTE, 1),
+            start + timedelta(minutes=3),
+            Decimal("100"),
+            Decimal("100"),
+            Decimal("94"),
+            Decimal("95"),
+            Decimal("1"),
+        ),
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=1, direction=LONG)
+    if bar.close == 102:
+        closePosition(positionId=state.positions[0].id, size=1)
+    if bar.close == 103:
+        createPosition(size=1, direction=LONG, stop=95)
+"""
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=4), True, source
+    )
+    assert len(result["trades"]) == 2
+    assert len(result["tax_settlements"]) == 1
+    assert result["tax_settlements"][0]["withholding"] == Decimal("0.02")
+    assert result["tax_pending"]["day_net_profit"] == Decimal("-1.50")
 
 
 def test_position_history_marks_previous_close_before_next_open_fill():
@@ -147,6 +183,235 @@ def test_future_bar_close_does_not_change_earlier_fill():
         **b["balance_history"][1],
         "account_id": a["balance_history"][1]["account_id"],
     }
+
+
+def test_netting_increase_and_reverse_realize_quantity_at_next_open():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start + timedelta(minutes=i), opening, close)
+        for i, (opening, close) in enumerate(
+            [("100", "101"), ("110", "102"), ("120", "103"), ("130", "104")]
+        )
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=2, direction=LONG)
+    if bar.close == 102:
+        createPosition(size=1, direction=LONG)
+    if bar.close == 103:
+        createPosition(size=4, direction=SHORT)
+"""
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=4), True, source
+    )
+    trade = result["trades"][0]
+    assert Decimal(trade["volume"]) == 3
+    assert Decimal(trade["entry_price"]) == Decimal(340) / 3
+    assert Decimal(trade["exit_price"]) == 130
+    assert Decimal(trade["close_fees"]) == Decimal("1.50")
+    assert result["open_position"]["side"] == -1
+    assert Decimal(result["open_position"]["volume"]) == 1
+    assert result["open_position"]["entry_price"] == Decimal("130")
+
+
+def test_hedging_split_and_opposite_merge_realize_both_sides():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start + timedelta(minutes=i), opening, close)
+        for i, (opening, close) in enumerate(
+            [
+                ("100", "101"),
+                ("110", "102"),
+                ("110", "103"),
+                ("120", "104"),
+                ("120", "105"),
+                ("130", "106"),
+            ]
+        )
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=2, direction=LONG)
+    if bar.close == 102:
+        splitPosition(positionId=state.positions[0].id, size=1)
+    if bar.close == 103:
+        createPosition(size=1, direction=SHORT)
+    if bar.close == 104:
+        mergePositions(positionId=state.positions[0].id, otherPositionId=state.positions[1].id)
+    if bar.close == 105:
+        mergePositions(positionId=state.positions[0].id, otherPositionId=state.positions[1].id)
+"""
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars,
+        account,
+        pair,
+        Decimal("1"),
+        rules,
+        policy,
+        start + timedelta(minutes=6),
+        True,
+        source,
+        position_mode=PositionMode.HEDGING,
+    )
+    assert [trade["reason"] for trade in result["trades"]] == ["merge", "merge"]
+    assert [Decimal(trade["gross_pnl"]) for trade in result["trades"]] == [
+        Decimal("4"),
+        Decimal("-2"),
+    ]
+    assert sum(Decimal(trade["close_fees"]) for trade in result["trades"]) == Decimal("1")
+    assert len(result["open_positions"]) == 1
+    assert Decimal(result["open_position"]["volume"]) == 1
+    assert result["open_position"]["entry_price"] == Decimal("110")
+
+
+def test_pending_limit_partial_cancel_and_intrabar_stop_are_causal():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        bar(start + timedelta(minutes=1), "100", "102"),
+        BarData(
+            "WIN",
+            TimeFrame(TimeUnit.MINUTE, 1),
+            start + timedelta(minutes=2),
+            Decimal("100"),
+            Decimal("110"),
+            Decimal("84"),
+            Decimal("100"),
+            Decimal("1"),
+        ),
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=2, direction=LONG, price=90, limit=LIMIT, stop=85, take=105)
+    if bar.close == 102:
+        cancelOrder(orderId=state.pending_orders[0].id, size=1)
+"""
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=3), True, source
+    )
+    assert result["order_history"][0]["status"] == "filled"
+    assert result["order_history"][1]["remaining_volume"] == "1"
+    assert result["trades"][0]["reason"] == "stop_loss"
+    assert Decimal(result["trades"][0]["volume"]) == 1
+    assert Decimal(result["trades"][0]["entry_price"]) == 90
+    assert Decimal(result["trades"][0]["exit_price"]) == 85
+
+
+@pytest.mark.parametrize(
+    ("opening", "high", "low", "close", "entry"),
+    [("100", "110", "89", "92", "90"), ("85", "90", "84", "88", "85")],
+)
+def test_limit_price_improvement_and_no_pre_fill_intrabar_take(opening, high, low, close, entry):
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        BarData(
+            "WIN",
+            TimeFrame(TimeUnit.MINUTE, 1),
+            start + timedelta(minutes=1),
+            Decimal(opening),
+            Decimal(high),
+            Decimal(low),
+            Decimal(close),
+            Decimal("1"),
+        ),
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=1, direction=LONG, price=90, limit=LIMIT, stop=80, take=95)
+"""
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=2), True, source
+    )
+    assert result["trades"] == []
+    assert result["open_position"]["entry_price"] == Decimal(entry)
+
+
+def test_netting_increase_executes_crossed_new_protection_at_open():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        bar(start + timedelta(minutes=1), "100", "102"),
+        bar(start + timedelta(minutes=2), "100", "103"),
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=1, direction=LONG, stop=90)
+    if bar.close == 102:
+        createPosition(size=1, direction=LONG, stop=105)
+"""
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=3), True, source
+    )
+    assert result["trades"][0]["reason"] == "stop_loss"
+    assert Decimal(result["trades"][0]["exit_price"]) == 100
+    assert Decimal(result["trades"][0]["volume"]) == 2
+    assert result["open_positions"] == []
+
+
+def test_netting_increase_without_protection_clears_previous_stop():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        bar(start + timedelta(minutes=1), "100", "102"),
+        bar(start + timedelta(minutes=2), "100", "103"),
+        bar(start + timedelta(minutes=3), "80", "80"),
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=1, direction=LONG, stop=90)
+    if bar.close == 102:
+        createPosition(size=1, direction=LONG)
+"""
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=4), True, source
+    )
+    assert result["trades"] == []
+    assert result["open_position"]["stop_loss"] is None
+    assert Decimal(result["open_position"]["volume"]) == 2
+
+
+def test_hedged_same_direction_merge_weights_price_and_inherits_last_protection():
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        bar(start + timedelta(minutes=1), "100", "102"),
+        bar(start + timedelta(minutes=2), "110", "103"),
+        bar(start + timedelta(minutes=3), "110", "104"),
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=2, direction=LONG, stop=90)
+    if bar.close == 102:
+        createPosition(size=1, direction=LONG, stop=80)
+    if bar.close == 103:
+        mergePositions(positionId=state.positions[0].id, otherPositionId=state.positions[1].id)
+"""
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars,
+        account,
+        pair,
+        Decimal("1"),
+        rules,
+        policy,
+        start + timedelta(minutes=4),
+        True,
+        source,
+        position_mode=PositionMode.HEDGING,
+    )
+    assert len(result["open_positions"]) == 1
+    position = result["open_position"]
+    assert Decimal(position["volume"]) == 3
+    assert position["entry_price"] == Decimal(310) / 3
+    assert position["stop_loss"] == Decimal("80")
+    assert result["trades"] == []
 
 
 def test_dsl_runs_only_on_completed_working_timeframe_bars():

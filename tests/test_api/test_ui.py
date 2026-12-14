@@ -272,6 +272,7 @@ def test_user_runs_uploaded_backtest_and_browses_persisted_result(local_url, tmp
             page.get_by_label("Broker", exact=True).fill("XP")
             page.get_by_label("Trading pair", exact=True).fill("WIN")
             page.get_by_label("Initial balance").fill("0")
+            page.get_by_label("Position mode").select_option("HEDGING")
             page.get_by_label("Allow negative balance").check()
             page.get_by_label("Data source").select_option("upload")
             page.get_by_label("Parquet file (maximum 100 MiB)").set_input_files(parquet)
@@ -281,6 +282,10 @@ def test_user_runs_uploaded_backtest_and_browses_persisted_result(local_url, tmp
             page.get_by_label("Trading timezone (IANA)").fill("UTC")
             page.get_by_role("button", name="Save setup").click()
             page.locator("#setups").get_by_text("Causal WIN", exact=True).click()
+            assert (
+                page.request.get(local_url + "/api/setups").json()[0]["setup"]["position_mode"]
+                == "HEDGING"
+            )
             page.locator("#setups").get_by_role("button", name="Run backtest").click()
             expect(page.locator("#runs")).to_contain_text("completed", timeout=15000)
             page.locator("#runs summary").click()

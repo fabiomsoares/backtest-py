@@ -58,6 +58,7 @@ def client_for(path):
 
 def test_setup_persists_across_application_restarts(tmp_path, setup_data):
     path = tmp_path / "setups.sqlite3"
+    setup_data["position_mode"] = "HEDGING"
     with client_for(path) as client:
         login(client)
         catalog = client.get("/api/algorithms").json()
@@ -79,6 +80,7 @@ def test_setup_persists_across_application_restarts(tmp_path, setup_data):
         saved = response.json()
         assert saved["setup"]["source"]["url"] == setup_data["source"]["url"]
         assert saved["setup"]["bar_minutes"] == 1
+        assert saved["setup"]["position_mode"] == "HEDGING"
         algorithm = client.get("/api/setups/{}/algorithm".format(saved["id"]))
         assert algorithm.status_code == 200
         assert algorithm.json()["version"] == 1
@@ -548,10 +550,34 @@ def test_causal_run_is_persisted_with_setup_rules_tax_and_equity(tmp_path, setup
         assert result["tax_settlements"][1]["cash_due"] == "0.66"
         assert len(result["source_sha256"]) == 64
         assert result["order_history"][-1]["status"] == "pending"
+        setup_data.update(
+            name="Hedging execution",
+            position_mode="HEDGING",
+            algorithm_source=(
+                "def on_bar(bar, state):\n"
+                "    if bar.close == 110:\n"
+                "        createPosition(size=1, direction=LONG)\n"
+                "        createPosition(size=1, direction=SHORT)\n"
+            ),
+        )
+        hedge_setup = client.post("/api/setups", json=setup_data)
+        assert hedge_setup.status_code == 201
+        hedge_run = client.post("/api/runs", json={"setup_id": hedge_setup.json()["id"]})
+        assert hedge_run.status_code == 202
+        hedge_id = hedge_run.json()["id"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            hedge_record = client.get("/api/runs/" + hedge_id).json()
+            if hedge_record["status"] not in ("queued", "running"):
+                break
+            time.sleep(0.01)
+        assert hedge_record["status"] == "completed", hedge_record
+        assert hedge_record["result"]["open_position"] is None
+        assert {p["side"] for p in hedge_record["result"]["open_positions"]} == {1, -1}
     with client_for(database) as client:
         login(client)
         assert client.get("/api/runs/" + identifier).json() == record
-        assert client.get("/api/runs").json()["runs"][0]["id"] == identifier
+        assert identifier in {run["id"] for run in client.get("/api/runs").json()["runs"]}
 
 
 def test_run_rejects_private_data_url_and_reports_failure(tmp_path, setup_data):

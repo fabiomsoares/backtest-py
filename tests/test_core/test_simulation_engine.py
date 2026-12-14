@@ -738,3 +738,248 @@ def test_limit_netting_close_allocates_its_prepaid_fees_to_the_closed_trade() ->
     assert result.payoff == Decimal("-3.5")
     assert Decimal(result.trades[0]["net_pnl"]) == result.payoff
     assert result.order_history[-1]["status"] == "FILLED"
+
+
+def test_netting_increase_replaces_protection_and_crossed_stop_executes_immediately() -> None:
+    class Increase(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(TradingActionType.OPEN, Decimal("1"), stop_loss=Decimal("90")),
+                )
+            if len(state.history) == 2:
+                return (
+                    TradingAction(TradingActionType.OPEN, Decimal("2"), stop_loss=Decimal("106")),
+                )
+            return ()
+
+    context = make_context()
+    context.bindings = [replace(context.bindings[0], algorithm=Increase())]
+    result = SimulationEngine(context).run()
+    trade = result.trades[0]
+    assert trade["reason"] == "stop_loss"
+    assert Decimal(trade["volume"]) == 3
+    assert Decimal(trade["entry_price"]) == Decimal(310) / 3
+    assert Decimal(trade["exit_price"]) == 105
+
+
+def test_netting_increase_without_protection_clears_previous_levels() -> None:
+    class Increase(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(
+                        TradingActionType.OPEN,
+                        Decimal("1"),
+                        stop_loss=Decimal("90"),
+                        take_profit=Decimal("150"),
+                    ),
+                )
+            if len(state.history) == 2:
+                return (TradingAction(TradingActionType.OPEN, Decimal("1")),)
+            return ()
+
+    context = make_context()
+    context.market_data = {next(iter(context.market_data)): make_bars(["100", "105", "80"])}
+    context.bindings = [replace(context.bindings[0], algorithm=Increase())]
+    result = SimulationEngine(context).run()
+    assert len(result.trades) == 1
+    assert result.trades[0]["reason"] == "end_of_run"
+    assert Decimal(result.trades[0]["volume"]) == 2
+
+
+def test_hedging_split_merge_and_offset_preserve_accounting() -> None:
+    class ManagePositions(Algorithm):
+        def on_bar(self, state):
+            n = len(state.history)
+            if n == 1:
+                return (TradingAction(TradingActionType.OPEN, Decimal("2")),)
+            if n == 2:
+                return (
+                    TradingAction(
+                        TradingActionType.SPLIT, Decimal("1"), position_id=state.positions[0].id
+                    ),
+                )
+            if n == 3:
+                return (
+                    TradingAction(
+                        TradingActionType.MERGE,
+                        position_id=state.positions[0].id,
+                        other_position_id=state.positions[1].id,
+                    ),
+                )
+            if n == 4:
+                return (TradingAction(TradingActionType.OPEN, Decimal("1"), -1),)
+            if n == 5:
+                return (
+                    TradingAction(
+                        TradingActionType.MERGE,
+                        position_id=state.positions[0].id,
+                        other_position_id=state.positions[1].id,
+                    ),
+                )
+            return ()
+
+    context = make_context(PositionMode.HEDGING)
+    context.market_data = {
+        next(iter(context.market_data)): make_bars(["100", "100", "100", "110", "120"])
+    }
+    context.bindings = [replace(context.bindings[0], algorithm=ManagePositions())]
+    result = SimulationEngine(context).run()
+    assert [trade["reason"] for trade in result.trades] == ["merge", "merge", "end_of_run"]
+    assert [Decimal(trade["gross_pnl"]) for trade in result.trades] == [
+        Decimal("4"),
+        Decimal("-2"),
+        Decimal("4"),
+    ]
+    assert sum(Decimal(trade["close_fees"]) for trade in result.trades) == Decimal("1.50")
+    assert (
+        len({row["position_id"] for row in result.position_history if row["status"] == "SPLIT"})
+        == 1
+    )
+
+
+def test_split_allocates_prepaid_entry_fees_without_charging_twice() -> None:
+    class Split(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (TradingAction(TradingActionType.OPEN, Decimal("2")),)
+            if len(state.history) == 2:
+                return (
+                    TradingAction(
+                        TradingActionType.SPLIT, Decimal("1"), position_id=state.positions[0].id
+                    ),
+                )
+            return ()
+
+    context = make_context(PositionMode.HEDGING)
+    context.market_data = {next(iter(context.market_data)): make_bars(["100", "100", "100"])}
+    context.bindings = [replace(context.bindings[0], algorithm=Split())]
+    context.trading_rules = [
+        replace(
+            context.trading_rules[0],
+            custody_fee=Fee(FeeType.FLAT_PER_TRADE, FeeTiming.ON_CREATE, Decimal("2")),
+        )
+    ]
+    result = SimulationEngine(context).run()
+    assert [Decimal(trade["open_fees"]) for trade in result.trades] == [Decimal("1"), Decimal("1")]
+    assert result.payoff == Decimal("-3")
+    assert sum(Decimal(trade["net_pnl"]) for trade in result.trades) == result.payoff
+
+
+def test_netting_reversal_accounts_for_realized_profit_before_margin_check() -> None:
+    class Reverse(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (TradingAction(TradingActionType.OPEN, Decimal("1")),)
+            if len(state.history) == 2:
+                return (TradingAction(TradingActionType.OPEN, Decimal("2"), -1),)
+            return ()
+
+    context = make_context()
+    context.accounts[0] = replace(context.accounts[0], initial_balance=Decimal("155"))
+    context.market_data = {next(iter(context.market_data)): make_bars(["100", "105"])}
+    context.bindings = [replace(context.bindings[0], algorithm=Reverse())]
+    result = SimulationEngine(context).run()
+    assert len(result.trades) == 2
+    assert [trade["side"] for trade in result.trades] == [1, -1]
+    assert Decimal(result.trades[0]["gross_pnl"]) == Decimal("1")
+
+
+def test_partial_cancel_keeps_remaining_order_and_allocates_creation_fee() -> None:
+    class PartialCancel(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(TradingActionType.OPEN, Decimal("2"), limit_price=Decimal("90")),
+                )
+            if len(state.history) == 2:
+                return (
+                    TradingAction(
+                        TradingActionType.CANCEL, Decimal("1"), order_id=state.pending_orders[0].id
+                    ),
+                )
+            return ()
+
+    context = make_context()
+    context.market_data = {next(iter(context.market_data)): make_bars(["100", "100", "90"])}
+    context.bindings = [replace(context.bindings[0], algorithm=PartialCancel())]
+    context.trading_rules = [
+        replace(
+            context.trading_rules[0],
+            custody_fee=Fee(FeeType.FLAT_PER_TRADE, FeeTiming.ON_CREATE, Decimal("2")),
+        )
+    ]
+    result = SimulationEngine(context).run()
+    assert [row["status"] for row in result.order_history] == [
+        "PENDING",
+        "PARTIALLY_CANCELLED",
+        "FILLED",
+    ]
+    assert Decimal(result.trades[0]["volume"]) == 1
+    assert Decimal(result.trades[0]["open_fees"]) == 1
+
+
+def test_rejected_close_does_not_mutate_positions_or_cash() -> None:
+    context = make_context(PositionMode.HEDGING)
+    engine = SimulationEngine(context)
+    engine._reset()
+    binding = context.bindings[0]
+    bar = next(iter(context.market_data.values()))[0]
+    engine._open_position(
+        binding, TradingAction(TradingActionType.OPEN, Decimal("1")), bar, bar.timestamp
+    )
+    account = engine._accounts[binding.account_id]
+    before_cash = account.cash
+    with pytest.raises(ValueError, match="exceeds"):
+        engine._close_position(
+            binding, TradingAction(TradingActionType.CLOSE, Decimal("2")), bar.close, bar.timestamp
+        )
+    assert len(account.positions) == 1
+    assert account.positions[0].signed_volume == 1
+    assert account.cash == before_cash and not engine._trades
+
+
+def test_invalid_position_actions_and_overcancellation_are_rejected_without_mutation() -> None:
+    identifier = uuid4()
+    with pytest.raises(ValueError, match="finite"):
+        TradingAction(TradingActionType.OPEN, Decimal("NaN"))
+    with pytest.raises(ValueError, match="distinct"):
+        TradingAction(TradingActionType.MERGE, position_id=identifier, other_position_id=identifier)
+
+    context = make_context(PositionMode.HEDGING)
+    engine = SimulationEngine(context)
+    engine._reset()
+    binding = context.bindings[0]
+    timestamp = next(iter(context.market_data.values()))[0].timestamp
+    engine._submit_limit_order(
+        binding,
+        TradingAction(TradingActionType.OPEN, Decimal("2"), limit_price=Decimal("90")),
+        timestamp,
+    )
+    order = engine._pending_orders[0]
+    cash = engine._accounts[binding.account_id].cash
+    with pytest.raises(ValueError, match="exceeds"):
+        engine._cancel_order(order, timestamp, "requested", Decimal("3"))
+    assert engine._pending_orders == [order]
+    assert order.action.volume == Decimal("2")
+    assert engine._accounts[binding.account_id].cash == cash
+
+
+def test_zero_volume_close_closes_all_matching_hedged_positions() -> None:
+    class OpenAndClose(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(TradingActionType.OPEN, Decimal("1")),
+                    TradingAction(TradingActionType.OPEN, Decimal("2"), -1),
+                )
+            if len(state.history) == 2:
+                return (TradingAction(TradingActionType.CLOSE),)
+            return ()
+
+    context = make_context(PositionMode.HEDGING)
+    context.bindings = [replace(context.bindings[0], algorithm=OpenAndClose())]
+    result = SimulationEngine(context).run()
+    assert [Decimal(t["volume"]) for t in result.trades] == [Decimal("1"), Decimal("2")]
+    assert all(t["reason"] == "signal" for t in result.trades)

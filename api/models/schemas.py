@@ -107,6 +107,7 @@ class BacktestSetup(BaseModel):
     timezone: str = Field(default="America/Sao_Paulo", min_length=1, max_length=100)
     initial_balance: Decimal = Field(default=Decimal("100000"), ge=0, allow_inf_nan=False)
     allow_negative_balance: bool = False
+    position_mode: Literal["NETTING", "HEDGING"] = "NETTING"
 
     @model_validator(mode="after")
     def validate_setup(self) -> "BacktestSetup":

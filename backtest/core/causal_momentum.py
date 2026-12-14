@@ -1,14 +1,14 @@
-"""Causal single-market execution for the trusted one-bar momentum algorithm."""
+"""Causal single-market execution for the workspace runner."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from backtest.core.market_clock import ScheduledEvent, market_clock
 from backtest.core.timeframes import TimeframeAggregator
-from backtest.core.tax_ledger import DailyTaxSettlement, TaxLedger, TaxPolicy
+from backtest.core.tax_ledger import DailyTaxSettlement, TaxLedger, TaxPolicy, TaxSettlement
 from backtest.models.financial_entities import Account, TradingPair
 from backtest.models.market_data import BarData
 from backtest.models.simulation import (
@@ -16,6 +16,9 @@ from backtest.models.simulation import (
     AlgorithmStartState,
     AlgorithmState,
     BalanceSnapshot,
+    OrderType,
+    PendingOrderSnapshot,
+    PositionMode,
     PositionSnapshot,
     TradingAction,
 )
@@ -42,6 +45,26 @@ class LinearExecutionRules:
             raise ValueError("allows_limit_orders must be a boolean")
 
 
+@dataclass
+class _Position:
+    id: UUID
+    entry_price: Decimal
+    opened_at: datetime
+    volume: Decimal
+    side: int
+    stop_loss: Optional[Decimal]
+    take_profit: Optional[Decimal]
+
+
+@dataclass
+class _RestingOrder:
+    id: UUID
+    action: TradingAction
+    created_at: datetime
+    record: Dict[str, Any]
+    bars_waited: int = 0
+
+
 def run_momentum(
     bars: Sequence[BarData],
     account: Account,
@@ -53,12 +76,9 @@ def run_momentum(
     allow_negative_balance: bool,
     algorithm_source: Optional[str] = None,
     working_timeframe_minutes: Optional[int] = None,
+    position_mode: PositionMode = PositionMode.NETTING,
 ) -> Dict[str, Any]:
-    """Run one trusted strategy; ``end`` is an exclusive, aware period boundary.
-
-    Market actions generated at a completed bar execute at the first available
-    open at or after that completion. Unfilled actions and positions are retained.
-    """
+    """Run completed-bar decisions at subsequent opens, retaining final exposure."""
     if not bars:
         raise ValueError("the selected period contains no bars")
     if end.tzinfo is None or end.utcoffset() is None:
@@ -66,6 +86,8 @@ def run_momentum(
     end = end.astimezone(timezone.utc)
     if not volume.is_finite() or volume <= 0:
         raise ValueError("volume must be positive and finite")
+    if not isinstance(position_mode, PositionMode):
+        raise ValueError("position_mode must be a PositionMode")
     for bar in bars:
         if bar.symbol != pair.pair_code:
             raise ValueError("bar symbol does not match the trading pair")
@@ -107,34 +129,47 @@ def run_momentum(
     parameters = {"binding_id": binding_id, "volume": volume}
     cash = account.initial_balance
     last_price: Optional[Decimal] = None
-    position: Optional[Dict[str, Any]] = None
-    pending: Optional[TradingAction] = None
+    open_positions: List[_Position] = []
+    queued: List[Tuple[TradingAction, Dict[str, Any]]] = []
+    resting: List[_RestingOrder] = []
     trades: List[Dict[str, Any]] = []
     orders: List[Dict[str, Any]] = []
     positions: List[Dict[str, Any]] = []
     balances: List[Dict[str, Any]] = []
-    history: List[BarData] = []
     settlements: List[Dict[str, Any]] = []
     ledger = TaxLedger(tax_policy)
 
-    def values() -> Tuple[Decimal, Decimal, Decimal]:
-        position_volume = position["volume"] if position else Decimal("0")
-        direction = position["side"] if position else 1
-        margin = rules.margin_per_contract * position_volume if position else Decimal("0")
-        pnl = (
-            (last_price - position["entry_price"])
-            * position_volume
-            * direction
+    def apply_settlements(items: Sequence[TaxSettlement]) -> None:
+        nonlocal cash
+        for settlement in items:
+            cash -= (
+                settlement.withholding
+                if isinstance(settlement, DailyTaxSettlement)
+                else settlement.cash_due
+            )
+            settlements.append({"type": type(settlement).__name__, **asdict(settlement)})
+
+    def pnl(position: _Position, price: Decimal, quantity: Optional[Decimal] = None) -> Decimal:
+        return (
+            (price - position.entry_price)
+            * (position.volume if quantity is None else quantity)
+            * position.side
             * rules.tick_value
             / rules.tick_size
-            if position and last_price is not None
+        )
+
+    def values() -> Tuple[Decimal, Decimal, Decimal]:
+        margin = sum((p.volume * rules.margin_per_contract for p in open_positions), Decimal("0"))
+        unrealized = (
+            sum((pnl(p, last_price) for p in open_positions), Decimal("0"))
+            if last_price is not None
             else Decimal("0")
         )
-        return margin, pnl, cash + pnl
+        return margin, unrealized, cash + unrealized
 
     def balance() -> BalanceSnapshot:
-        margin, pnl, equity = values()
-        return BalanceSnapshot(account.id, cash, margin, equity - margin, pnl, equity)
+        margin, unrealized, equity = values()
+        return BalanceSnapshot(account.id, cash, margin, equity - margin, unrealized, equity)
 
     def record_balance(timestamp: datetime) -> None:
         state = balance()
@@ -150,32 +185,61 @@ def run_momentum(
             }
         )
 
-    def close_position(price: Decimal, timestamp: datetime, reason: str) -> None:
-        nonlocal cash, position
-        if position is None:
-            return
-        closing_volume = position["volume"]
-        gross = (
-            (price - position["entry_price"])
-            * closing_volume
-            * position["side"]
-            * rules.tick_value
-            / rules.tick_size
+    def mark(
+        position: _Position, timestamp: datetime, price: Decimal, status: str, **details: Any
+    ) -> None:
+        closed = status == "CLOSED"
+        positions.append(
+            {
+                "timestamp": timestamp.isoformat(),
+                "position_id": str(position.id),
+                "status": status,
+                "signed_volume": str(Decimal("0") if closed else position.volume * position.side),
+                "entry_price": str(position.entry_price),
+                "current_price": str(price),
+                "unrealized_pnl": str(Decimal("0") if closed else pnl(position, price)),
+                "stop_loss": (
+                    str(position.stop_loss)
+                    if position.stop_loss is not None and not closed
+                    else None
+                ),
+                "take_profit": (
+                    str(position.take_profit)
+                    if position.take_profit is not None and not closed
+                    else None
+                ),
+                "stop_order_type": (
+                    "STOP" if position.stop_loss is not None and not closed else None
+                ),
+                "take_profit_order_type": (
+                    ("LIMIT" if rules.allows_limit_orders else "STOP")
+                    if position.take_profit is not None and not closed
+                    else None
+                ),
+                **details,
+            }
         )
-        fees = rules.round_trip_fee_per_contract * closing_volume
+
+    def close_position(
+        position: _Position, quantity: Decimal, price: Decimal, timestamp: datetime, reason: str
+    ) -> None:
+        nonlocal cash
+        if quantity <= 0 or quantity > position.volume:
+            raise ValueError("close rejected: invalid position volume")
+        gross = pnl(position, price, quantity)
+        fees = rules.round_trip_fee_per_contract * quantity
         net = gross - fees
+        apply_settlements(ledger.record(timestamp, net))
         cash += net
-        if ledger.record(timestamp, net):
-            raise RuntimeError("tax settlement was not scheduled")
         trades.append(
             {
-                "position_id": str(position["id"]),
-                "opened_at": position["opened_at"].isoformat(),
+                "position_id": str(position.id),
+                "opened_at": position.opened_at.isoformat(),
                 "timestamp": timestamp.isoformat(),
                 "pair_code": pair.pair_code,
-                "side": int(position["side"]),
-                "volume": str(closing_volume),
-                "entry_price": str(position["entry_price"]),
+                "side": position.side,
+                "volume": str(quantity),
+                "entry_price": str(position.entry_price),
                 "exit_price": str(price),
                 "gross_pnl": str(gross),
                 "close_fees": str(fees),
@@ -183,24 +247,229 @@ def run_momentum(
                 "reason": reason,
             }
         )
-        positions.append(
-            {
-                "timestamp": timestamp.isoformat(),
-                "position_id": str(position["id"]),
-                "status": "CLOSED",
-                "signed_volume": "0",
-                "entry_price": str(position["entry_price"]),
-                "current_price": str(price),
-                "unrealized_pnl": "0",
-                "realized_pnl": str(net),
-                "stop_loss": None,
-                "take_profit": None,
-                "stop_order_type": None,
-                "take_profit_order_type": None,
-                "reason": reason,
-            }
+        position.volume -= quantity
+        status = "CLOSED" if position.volume == 0 else "PARTIALLY_CLOSED"
+        mark(position, timestamp, price, status, realized_pnl=str(net), reason=reason)
+        if position.volume == 0:
+            open_positions.remove(position)
+
+    def at_price(position: _Position, price: Decimal, timestamp: datetime) -> bool:
+        stop, take = position.stop_loss, position.take_profit
+        is_long = position.side > 0
+        reason = None
+        if stop is not None and (price <= stop if is_long else price >= stop):
+            reason = "stop_loss"
+        elif take is not None and (price >= take if is_long else price <= take):
+            reason = "take_profit"
+        if reason is None:
+            return False
+        close_position(position, position.volume, price, timestamp, reason)
+        return True
+
+    def bar_exit(
+        position: _Position, bar: BarData, timestamp: datetime, intrabar_fill: bool = False
+    ) -> None:
+        is_long = position.side > 0
+        stop, take = position.stop_loss, position.take_profit
+        if stop is not None and (bar.low <= stop if is_long else bar.high >= stop):
+            close_position(position, position.volume, stop, timestamp, "stop_loss")
+        elif take is not None:
+            favorable = bar.close if intrabar_fill else (bar.high if is_long else bar.low)
+            if favorable >= take if is_long else favorable <= take:
+                close_position(position, position.volume, take, timestamp, "take_profit")
+
+    def find_position(identifier: Optional[UUID]) -> _Position:
+        position = next((p for p in open_positions if p.id == identifier), None)
+        if position is None:
+            raise ValueError("position not found for account, broker and pair")
+        return position
+
+    def validate_protection(action: TradingAction, price: Decimal) -> None:
+        if action.stop_loss is not None and (price - action.stop_loss) * action.side <= 0:
+            raise ValueError("stop_loss must be on the losing side of entry")
+        if action.take_profit is not None and (action.take_profit - price) * action.side <= 0:
+            raise ValueError("take_profit must be on the profitable side of entry")
+
+    def fill_open(
+        action: TradingAction, price: Decimal, timestamp: datetime, record: Dict[str, Any]
+    ) -> Optional[_Position]:
+        existing = (
+            open_positions[0] if position_mode == PositionMode.NETTING and open_positions else None
         )
-        position = None
+        opposite = existing is not None and existing.side != action.side
+        closing = (
+            min(existing.volume, action.volume)
+            if opposite and existing is not None
+            else Decimal("0")
+        )
+        if existing is None or (opposite and action.volume > closing):
+            if action.limit_price is None:
+                validate_protection(action, price)
+        current_margin = sum(
+            (p.volume * rules.margin_per_contract for p in open_positions), Decimal("0")
+        )
+        current_pnl = sum((pnl(p, price) for p in open_positions), Decimal("0"))
+        resulting_margin = current_margin + rules.margin_per_contract * (
+            action.volume
+            if existing is None
+            else (action.volume if not opposite else action.volume - 2 * closing)
+        )
+        realized = (
+            (pnl(existing, price, closing) - rules.round_trip_fee_per_contract * closing)
+            if existing is not None and closing
+            else Decimal("0")
+        )
+        removed_unrealized = (
+            pnl(existing, price, closing) if existing is not None and closing else Decimal("0")
+        )
+        projected_equity = cash + realized + current_pnl - removed_unrealized
+        if not allow_negative_balance and projected_equity < resulting_margin:
+            record["status"] = "rejected_insufficient_margin"
+            return None
+        if opposite and existing is not None:
+            close_position(existing, closing, price, timestamp, "signal")
+            remaining = action.volume - closing
+            if remaining == 0:
+                record["position_id"] = str(existing.id)
+                return existing if existing in open_positions else None
+            action = replace(action, volume=remaining)
+            existing = None
+        if existing is None:
+            position = _Position(
+                uuid4(),
+                price,
+                timestamp,
+                action.volume,
+                action.side,
+                action.stop_loss,
+                action.take_profit,
+            )
+            open_positions.append(position)
+            mark(position, timestamp, price, "OPEN")
+        else:
+            total = existing.volume + action.volume
+            existing.entry_price = (
+                existing.entry_price * existing.volume + price * action.volume
+            ) / total
+            existing.volume = total
+            existing.stop_loss, existing.take_profit = action.stop_loss, action.take_profit
+            position = existing
+            mark(position, timestamp, price, "INCREASED")
+        record["position_id"] = str(position.id)
+        return position
+
+    def execute(
+        action: TradingAction, record: Dict[str, Any], price: Decimal, timestamp: datetime
+    ) -> None:
+        record["checked_at"], record["price"] = timestamp.isoformat(), str(price)
+        position: Optional[_Position] = None
+        if action.action_type == ActionType.OPEN:
+            if action.limit_price is not None:
+                if not rules.allows_limit_orders:
+                    raise ValueError("limit orders are forbidden by trading rules")
+                if action.order_type not in (None, OrderType.LIMIT):
+                    raise ValueError("only limit orders are supported")
+                validate_protection(action, action.limit_price)
+                resting.append(_RestingOrder(UUID(record["order_id"]), action, timestamp, record))
+                record["limit_price"] = str(action.limit_price)
+                return
+            position = fill_open(action, price, timestamp, record)
+            if record["status"] == "rejected_insufficient_margin":
+                return
+        elif action.action_type == ActionType.CANCEL:
+            order = next((item for item in resting if item.id == action.order_id), None)
+            if order is None:
+                raise ValueError("cancel rejected: no matching pending order")
+            cancelled = action.volume or order.action.volume
+            if cancelled > order.action.volume:
+                raise ValueError("cancel rejected: requested volume exceeds pending order volume")
+            remaining = order.action.volume - cancelled
+            record["cancelled_volume"] = str(cancelled)
+            record["remaining_volume"] = str(remaining)
+            if remaining:
+                order.action = replace(order.action, volume=remaining)
+                order.record["size"] = str(remaining)
+            else:
+                resting.remove(order)
+                order.record["status"] = "cancelled"
+        elif action.action_type == ActionType.CLOSE:
+            if not any(p.id == action.position_id for p in open_positions) and any(
+                row["position_id"] == str(action.position_id) and row["status"] == "CLOSED"
+                for row in positions
+            ):
+                record["status"] = "cancelled_position_already_closed"
+                return
+            position = find_position(action.position_id)
+            quantity = action.volume or position.volume
+            if quantity > position.volume:
+                raise ValueError("close rejected: requested volume exceeds open position volume")
+            close_position(position, quantity, price, timestamp, "algorithm")
+            position = None
+        elif action.action_type == ActionType.MODIFY:
+            position = find_position(action.position_id)
+            if (
+                action.volume > 0
+                or action.limit_price is not None
+                or action.metadata.get("leverage") is not None
+                or action.metadata.get("margin") is not None
+            ):
+                raise ValueError("an open position can only modify stop and take protection")
+            position.stop_loss, position.take_profit = action.stop_loss, action.take_profit
+            mark(position, timestamp, price, "MODIFIED")
+            position = None
+        elif action.action_type == ActionType.SPLIT:
+            if position_mode != PositionMode.HEDGING:
+                raise ValueError("split requires hedging mode")
+            position = find_position(action.position_id)
+            if action.volume >= position.volume:
+                raise ValueError("split volume must be smaller than position volume")
+            position.volume -= action.volume
+            child = replace(position, id=uuid4(), volume=action.volume)
+            open_positions.append(child)
+            mark(position, timestamp, price, "SPLIT", child_id=str(child.id))
+            mark(child, timestamp, price, "OPEN", parent_id=str(position.id))
+            position = None
+        elif action.action_type == ActionType.MERGE:
+            if position_mode != PositionMode.HEDGING:
+                raise ValueError("merge requires hedging mode")
+            first = find_position(action.position_id)
+            second = find_position(action.other_position_id)
+            if first.side != second.side:
+                quantity = min(first.volume, second.volume)
+                close_position(first, quantity, price, timestamp, "merge")
+                close_position(second, quantity, price, timestamp, "merge")
+                position = (
+                    first
+                    if first in open_positions
+                    else (second if second in open_positions else None)
+                )
+            else:
+                total = first.volume + second.volume
+                first.entry_price = (
+                    first.entry_price * first.volume + second.entry_price * second.volume
+                ) / total
+                first.volume = total
+                first.stop_loss, first.take_profit = second.stop_loss, second.take_profit
+                mark(second, timestamp, price, "MERGED", into_id=str(first.id))
+                open_positions.remove(second)
+                mark(first, timestamp, price, "INCREASED", from_id=str(second.id))
+                position = first
+        else:
+            raise ValueError("unsupported trading action")
+        record["status"], record["filled_at"] = "filled", timestamp.isoformat()
+        if position is not None:
+            at_price(position, price, timestamp)
+
+    def fill_limit(
+        order: _RestingOrder, price: Decimal, timestamp: datetime, bar: Optional[BarData] = None
+    ) -> None:
+        position = fill_open(order.action, price, timestamp, order.record)
+        resting.remove(order)
+        if order.record["status"] == "rejected_insufficient_margin":
+            return
+        order.record.update(status="filled", filled_at=timestamp.isoformat(), price=str(price))
+        if position is not None and not at_price(position, price, timestamp) and bar is not None:
+            bar_exit(position, bar, timestamp, intrabar_fill=True)
 
     algorithm.on_start(AlgorithmStartState(account.broker.id, pair, account, balance(), parameters))
     local_day = bars[0].timestamp.astimezone(tax_policy.timezone).date() + timedelta(days=1)
@@ -219,266 +488,137 @@ def run_momentum(
         if moment.timestamp > end:
             break
         for event in moment.closes:
-            if position:
-                is_long = position["side"] > 0
-                stop = position["stop_loss"]
-                take = position["take_profit"]
-                exit_price = None
-                exit_reason = ""
-                if stop is not None and (
-                    event.bar.low <= stop if is_long else event.bar.high >= stop
-                ):
-                    exit_price, exit_reason = stop, "stop_loss"
-                elif take is not None and (
-                    event.bar.high >= take if is_long else event.bar.low <= take
-                ):
-                    exit_price, exit_reason = take, "take_profit"
-                if exit_price is not None:
-                    close_position(exit_price, moment.timestamp, exit_reason)
-            history.append(event.bar)
-            completed = {key: aggregator.add(event.bar) for key, aggregator in aggregators.items()}
+            for position in list(open_positions):
+                bar_exit(position, event.bar, moment.timestamp)
             last_price = event.bar.close
-            current_working_bar = completed["{}m".format(working_minutes)]
-            if current_working_bar is None:
-                continue
-            _, pnl, _ = values()
-            snapshots = ()
-            if position:
-                snapshots = (
-                    PositionSnapshot(
-                        id=position["id"],
-                        account_id=account.id,
-                        broker_id=account.broker.id,
-                        pair_code=pair.pair_code,
-                        algorithm_id=binding_id,
-                        signed_volume=position["volume"] * position["side"],
-                        entry_price=position["entry_price"],
-                        current_price=last_price,
-                        unrealized_pnl=pnl,
-                        stop_loss=position["stop_loss"],
-                        take_profit=position["take_profit"],
-                    ),
+            for order in list(resting):
+                order.bars_waited += 1
+                touched = (
+                    event.bar.low <= order.action.limit_price
+                    if order.action.side > 0
+                    else event.bar.high >= order.action.limit_price
                 )
+                if touched:
+                    assert order.action.limit_price is not None
+                    fill_limit(order, order.action.limit_price, moment.timestamp, event.bar)
+                elif (
+                    order.action.expires_after_bars is not None
+                    and order.bars_waited >= order.action.expires_after_bars
+                ):
+                    resting.remove(order)
+                    order.record["status"] = "expired"
+            completed = {
+                name: aggregator.add(event.bar) for name, aggregator in aggregators.items()
+            }
+            current = completed["{}m".format(working_minutes)]
+            if current is None:
+                continue
+            snapshots = tuple(
+                PositionSnapshot(
+                    p.id,
+                    account.id,
+                    account.broker.id,
+                    pair.pair_code,
+                    binding_id,
+                    p.volume * p.side,
+                    p.entry_price,
+                    last_price,
+                    pnl(p, last_price),
+                    p.stop_loss,
+                    p.take_profit,
+                )
+                for p in open_positions
+            )
+            pending_snapshots = tuple(
+                PendingOrderSnapshot(
+                    o.id,
+                    account.id,
+                    account.broker.id,
+                    pair.pair_code,
+                    binding_id,
+                    o.action.side,
+                    o.action.volume,
+                    o.action.limit_price,
+                    o.action.stop_loss,
+                    o.action.take_profit,
+                    o.created_at,
+                    o.bars_waited,
+                    o.action.expires_after_bars,
+                )
+                for o in resting
+                if o.action.limit_price is not None
+            )
             state = AlgorithmState(
                 timestamp=moment.timestamp,
                 broker_id=account.broker.id,
                 pair=pair,
                 account=account,
-                current_bar=current_working_bar,
+                current_bar=current,
                 history=tuple(aggregators["{}m".format(working_minutes)].completed),
                 market_history={},
                 balance=balance(),
                 positions=snapshots,
                 parameters=parameters,
+                pending_orders=pending_snapshots,
                 timeframes={
-                    key: aggregator.completed[-1]
-                    for key, aggregator in aggregators.items()
-                    if aggregator.completed
+                    name: agg.completed[-1] for name, agg in aggregators.items() if agg.completed
                 },
                 partial_timeframes={
-                    key: aggregator.partial
-                    for key, aggregator in aggregators.items()
-                    if aggregator.partial is not None
+                    name: agg.partial
+                    for name, agg in aggregators.items()
+                    if agg.partial is not None
                 },
             )
-            actions = tuple(algorithm.on_bar(state))
-            if pending is not None and actions:
-                raise RuntimeError("algorithm generated an action while another is pending")
-            if len(actions) > 1:
-                raise RuntimeError("one-bar algorithm produced multiple actions")
-            if actions:
-                pending = actions[0]
-                orders.append(
-                    {
-                        "order_id": str(uuid4()),
-                        "action": pending.action_type.value,
-                        "created_at": moment.timestamp.isoformat(),
-                        "status": "pending",
-                        "position_id": str(pending.position_id) if pending.position_id else None,
-                        "size": str(pending.volume),
-                        "direction": pending.side,
-                    }
-                )
-        if moment.closes and position:
-            positions.append(
-                {
-                    "timestamp": moment.timestamp.isoformat(),
-                    "position_id": str(position["id"]),
-                    "status": "OPEN",
-                    "signed_volume": str(position["volume"] * position["side"]),
-                    "entry_price": str(position["entry_price"]),
-                    "current_price": str(last_price),
-                    "unrealized_pnl": str(values()[1]),
-                    "stop_loss": str(position["stop_loss"]) if position["stop_loss"] else None,
-                    "take_profit": (
-                        str(position["take_profit"]) if position["take_profit"] else None
-                    ),
-                    "stop_order_type": ("STOP" if position["stop_loss"] is not None else None),
-                    "take_profit_order_type": (
-                        position["take_profit_order_type"]
-                        if position["take_profit"] is not None
-                        else None
-                    ),
+            for action in algorithm.on_bar(state):
+                record = {
+                    "order_id": str(uuid4()),
+                    "action": action.action_type.value,
+                    "created_at": moment.timestamp.isoformat(),
+                    "status": "pending",
+                    "position_id": str(action.position_id) if action.position_id else None,
+                    "size": str(action.volume),
+                    "direction": action.side,
                 }
-            )
+                orders.append(record)
+                queued.append((action, record))
+        if moment.closes and last_price is not None:
+            for position in open_positions:
+                mark(position, moment.timestamp, last_price, "OPEN")
         for _ in moment.scheduled:
-            for settlement in ledger.advance(moment.timestamp):
-                debit = (
-                    settlement.withholding
-                    if isinstance(settlement, DailyTaxSettlement)
-                    else settlement.cash_due
-                )
-                cash -= debit
-                settlements.append({"type": type(settlement).__name__, **asdict(settlement)})
+            apply_settlements(ledger.advance(moment.timestamp))
         if moment.timestamp < end:
             for event in moment.opens:
                 last_price = event.price
-                if position:
-                    is_long = position["side"] > 0
-                    stop = position["stop_loss"]
-                    take = position["take_profit"]
-                    if stop is not None and (
-                        event.price <= stop if is_long else event.price >= stop
-                    ):
-                        close_position(event.price, moment.timestamp, "stop_loss")
-                    elif take is not None and (
-                        event.price >= take if is_long else event.price <= take
-                    ):
-                        close_position(event.price, moment.timestamp, "take_profit")
-                if pending is None:
-                    continue
-                order = orders[-1]
-                order["checked_at"] = moment.timestamp.isoformat()
-                order["price"] = str(event.price)
-                if pending.action_type == ActionType.OPEN:
-                    if position or pending.volume <= 0:
-                        raise RuntimeError("unsupported open action")
-                    if pending.limit_price is not None:
-                        raise RuntimeError("limit orders are not supported by this runner")
-                    if pending.stop_loss is not None and (
-                        (event.price - pending.stop_loss) * pending.side <= 0
-                    ):
-                        raise ValueError("stop_loss must be on the losing side of entry")
-                    if pending.take_profit is not None and (
-                        (pending.take_profit - event.price) * pending.side <= 0
-                    ):
-                        raise ValueError("take_profit must be on the profitable side of entry")
-                    if (
-                        not allow_negative_balance
-                        and balance().available < rules.margin_per_contract * pending.volume
-                    ):
-                        order["status"] = "rejected_insufficient_margin"
-                    else:
-                        position = {
-                            "id": uuid4(),
-                            "entry_price": event.price,
-                            "opened_at": moment.timestamp,
-                            "volume": pending.volume,
-                            "side": pending.side,
-                            "stop_loss": pending.stop_loss,
-                            "take_profit": pending.take_profit,
-                            "take_profit_order_type": (
-                                "LIMIT" if rules.allows_limit_orders else "STOP"
-                            ),
-                        }
-                        order["position_id"] = str(position["id"])
-                        order["status"] = "filled"
-                        positions.append(
-                            {
-                                "timestamp": moment.timestamp.isoformat(),
-                                "position_id": str(position["id"]),
-                                "status": "OPEN",
-                                "signed_volume": str(position["volume"] * position["side"]),
-                                "entry_price": str(position["entry_price"]),
-                                "current_price": str(event.price),
-                                "unrealized_pnl": "0",
-                                "stop_loss": (
-                                    str(position["stop_loss"])
-                                    if position["stop_loss"] is not None
-                                    else None
-                                ),
-                                "take_profit": (
-                                    str(position["take_profit"])
-                                    if position["take_profit"] is not None
-                                    else None
-                                ),
-                                "stop_order_type": (
-                                    "STOP" if position["stop_loss"] is not None else None
-                                ),
-                                "take_profit_order_type": (
-                                    position["take_profit_order_type"]
-                                    if position["take_profit"] is not None
-                                    else None
-                                ),
-                            }
-                        )
-                elif pending.action_type == ActionType.CLOSE:
-                    if not position:
-                        order["status"] = "cancelled_position_already_closed"
-                        pending = None
-                        continue
-                    if pending.position_id != position["id"]:
-                        raise RuntimeError("unsupported close action")
-                    closing_volume = pending.volume or position["volume"]
-                    if closing_volume != position["volume"]:
-                        raise RuntimeError("partial position closes are not supported")
-                    close_position(event.price, moment.timestamp, "algorithm")
-                    order["status"] = "filled"
-                elif pending.action_type == ActionType.MODIFY:
-                    if not position or pending.position_id != position["id"]:
-                        raise RuntimeError("unsupported modify action")
-                    if (
-                        pending.volume > 0
-                        or pending.limit_price is not None
-                        or pending.metadata.get("leverage") is not None
-                        or pending.metadata.get("margin") is not None
-                    ):
-                        raise ValueError(
-                            "an open position can only modify stop and take protection"
-                        )
-                    position["stop_loss"] = pending.stop_loss
-                    position["take_profit"] = pending.take_profit
-                    position["take_profit_order_type"] = (
-                        "LIMIT" if rules.allows_limit_orders else "STOP"
+                for position in list(open_positions):
+                    at_price(position, event.price, moment.timestamp)
+                actions, queued = queued, []
+                for action, record in actions:
+                    execute(action, record, event.price, moment.timestamp)
+                for order in list(resting):
+                    assert order.action.limit_price is not None
+                    touched = (
+                        event.price <= order.action.limit_price
+                        if order.action.side > 0
+                        else event.price >= order.action.limit_price
                     )
-                    positions.append(
-                        {
-                            "timestamp": moment.timestamp.isoformat(),
-                            "position_id": str(position["id"]),
-                            "status": "MODIFIED",
-                            "signed_volume": str(position["volume"] * position["side"]),
-                            "entry_price": str(position["entry_price"]),
-                            "current_price": str(event.price),
-                            "unrealized_pnl": str(values()[1]),
-                            "stop_loss": (
-                                str(position["stop_loss"])
-                                if position["stop_loss"] is not None
-                                else None
-                            ),
-                            "take_profit": (
-                                str(position["take_profit"])
-                                if position["take_profit"] is not None
-                                else None
-                            ),
-                            "stop_order_type": (
-                                "STOP" if position["stop_loss"] is not None else None
-                            ),
-                            "take_profit_order_type": (
-                                position["take_profit_order_type"]
-                                if position["take_profit"] is not None
-                                else None
-                            ),
-                        }
-                    )
-                    order["status"] = "filled"
-                else:
-                    raise RuntimeError("unsupported trading action")
-                if order["status"] == "filled":
-                    order["filled_at"] = moment.timestamp.isoformat()
-                pending = None
+                    if touched:
+                        fill_limit(order, event.price, moment.timestamp)
         record_balance(moment.timestamp)
     algorithm.on_end()
-    snapshot = ledger.snapshot()
+
+    def serialize_position(position: _Position) -> Dict[str, Any]:
+        return {
+            "id": str(position.id),
+            "entry_price": position.entry_price,
+            "opened_at": position.opened_at,
+            "volume": str(position.volume),
+            "side": position.side,
+            "stop_loss": position.stop_loss,
+            "take_profit": position.take_profit,
+            "take_profit_order_type": "LIMIT" if rules.allows_limit_orders else "STOP",
+        }
+
+    serialized = [serialize_position(p) for p in open_positions]
     return {
         "payoff": str(balance().equity - account.initial_balance),
         "balance_history": balances,
@@ -486,15 +626,7 @@ def run_momentum(
         "order_history": orders,
         "position_history": positions,
         "tax_settlements": settlements,
-        "tax_pending": asdict(snapshot),
-        "open_position": (
-            {
-                **position,
-                "id": str(position["id"]),
-                "volume": str(position["volume"]),
-                "side": int(position["side"]),
-            }
-            if position
-            else None
-        ),
+        "tax_pending": asdict(ledger.snapshot()),
+        "open_position": serialized[0] if len(serialized) == 1 else None,
+        "open_positions": serialized,
     }

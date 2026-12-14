@@ -63,6 +63,21 @@ class DSLAlgorithm(Algorithm):
                     cls._uuid(identifier, "orderId") if command.name == "cancelOrder" else None
                 ),
             )
+        if command.name == "splitPosition":
+            unsupported = set(args) - {"positionId", "size"}
+            if unsupported:
+                raise ValueError("splitPosition accepts only positionId and size")
+            return TradingAction(
+                ActionType.SPLIT,
+                volume=cls._decimal(args["size"], "size"),
+                position_id=cls._uuid(args["positionId"], "positionId"),
+            )
+        if command.name == "mergePositions":
+            return TradingAction(
+                ActionType.MERGE,
+                position_id=cls._uuid(args["positionId"], "positionId"),
+                other_position_id=cls._uuid(args["otherPositionId"], "otherPositionId"),
+            )
         if command.name == "modifyPosition":
             price = args.get("price")
             return TradingAction(

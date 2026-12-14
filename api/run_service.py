@@ -26,6 +26,7 @@ from backtest.models.financial_entities import (
     TraderAgent,
     TradingPair,
 )
+from backtest.models.simulation import PositionMode
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +182,7 @@ class RunService:
                 setup.allow_negative_balance,
                 setup.algorithm_source,
                 setup.working_timeframe_minutes,
+                PositionMode(setup.position_mode),
             )
             result["setup"] = setup.model_dump(mode="json")
             result["rules"] = rules.model_dump(mode="json")

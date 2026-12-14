@@ -1,6 +1,6 @@
 """Causal multi-market simulation engine."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, getcontext
 import hashlib
@@ -282,11 +282,17 @@ class SimulationEngine:
                     raise ValueError("limit orders are forbidden by trading rules")
                 self._submit_limit_order(binding, action, timestamp)
             else:
-                self._open_position(binding, action, bar, timestamp)
+                position = self._open_position(binding, action, bar, timestamp)
+                if position is not None:
+                    self._check_position_at_price(position, bar.close, timestamp)
         elif action.action_type == ActionType.CLOSE:
             self._close_position(binding, action, bar.close, timestamp)
         elif action.action_type == ActionType.MODIFY:
             self._modify_position(binding, action, bar)
+        elif action.action_type == ActionType.SPLIT:
+            self._split_position(binding, action, bar)
+        elif action.action_type == ActionType.MERGE:
+            self._merge_positions(binding, action, bar)
         elif action.action_type == ActionType.CANCEL:
             order = next(
                 (
@@ -302,7 +308,7 @@ class SimulationEngine:
             )
             if order is None:
                 raise ValueError("cancel rejected: no matching pending order")
-            self._cancel_order(order, timestamp, "requested")
+            self._cancel_order(order, timestamp, "requested", action.volume)
 
     @staticmethod
     def _validate_protection(action: TradingAction, entry_price: Decimal) -> None:
@@ -380,14 +386,38 @@ class SimulationEngine:
             }
         )
 
-    def _cancel_order(self, order: _PendingOrder, timestamp: datetime, reason: str) -> None:
+    def _cancel_order(
+        self,
+        order: _PendingOrder,
+        timestamp: datetime,
+        reason: str,
+        volume: Decimal = Decimal("0"),
+    ) -> None:
         rules = self._require_rules(order.binding.broker_id, order.binding.pair_code)
         pair = self._require_pair(order.binding.pair_code)
-        fees = self._fees(rules, FeeTiming.ON_CANCEL, order.action.volume, order.limit_price, pair)
+        total = order.action.volume
+        cancelled = volume or total
+        if cancelled > total:
+            raise ValueError("cancel rejected: requested volume exceeds pending order volume")
+        remaining = total - cancelled
+        if remaining and remaining < rules.min_volume:
+            raise ValueError("cancel rejected: remaining volume below minimum")
+        fees = self._fees(rules, FeeTiming.ON_CANCEL, cancelled, order.limit_price, pair)
         self._require_account(order.binding.account_id).cash -= fees
-        order.prepaid_fees += fees
-        self._pending_orders.remove(order)
-        self._record_order_event(order, timestamp, "CANCELLED", reason)
+        cancelled_prepaid = order.prepaid_fees * cancelled / total
+        if remaining:
+            cancelled_order = replace(
+                order,
+                action=replace(order.action, volume=cancelled),
+                prepaid_fees=cancelled_prepaid + fees,
+            )
+            order.action = replace(order.action, volume=remaining)
+            order.prepaid_fees -= cancelled_prepaid
+            self._record_order_event(cancelled_order, timestamp, "PARTIALLY_CANCELLED", reason)
+        else:
+            order.prepaid_fees += fees
+            self._pending_orders.remove(order)
+            self._record_order_event(order, timestamp, "CANCELLED", reason)
 
     def _process_pending_orders(self, bar: BarData, broker_id: UUID, pair_code: str) -> None:
         for order in list(self._pending_orders):
@@ -425,7 +455,10 @@ class SimulationEngine:
                 margin = self._resulting_margin(
                     account, order.binding, order.action, price, rules, pair
                 )
-                if account.cash - fees < margin:
+                cash_after_fill = self._cash_after_fill(
+                    account, order.binding, order.action, price, fees, order.prepaid_fees
+                )
+                if cash_after_fill < margin:
                     self._pending_orders.remove(order)
                     self._record_order_event(
                         order, bar.timestamp, "REJECTED", "insufficient_margin"
@@ -441,7 +474,9 @@ class SimulationEngine:
                 )
                 self._pending_orders.remove(order)
                 self._record_order_event(order, bar.timestamp, "FILLED", "limit_touched", price)
-                if position is not None:
+                if position is not None and not self._check_position_at_price(
+                    position, price, bar.timestamp
+                ):
                     filled_at_open = (
                         bar.open <= order.limit_price
                         if order.action.side > 0
@@ -468,9 +503,25 @@ class SimulationEngine:
         prepaid_fees: Optional[Decimal] = None,
     ) -> Optional[_Position]:
         price = execution_price if execution_price is not None else bar.close
-        if prepaid_fees is None:
-            self._validate_protection(action, price)
         account_state = self._require_account(binding.account_id)
+        existing_for_protection = next(
+            (
+                position
+                for position in account_state.positions
+                if account_state.configuration.position_mode == PositionMode.NETTING
+                and position.broker_id == binding.broker_id
+                and position.pair_code == binding.pair_code
+            ),
+            None,
+        )
+        if prepaid_fees is None and (
+            existing_for_protection is None
+            or (
+                existing_for_protection.signed_volume * action.side < 0
+                and action.volume > abs(existing_for_protection.signed_volume)
+            )
+        ):
+            self._validate_protection(action, price)
         rules = self._require_rules(binding.broker_id, binding.pair_code)
         pair = self._require_pair(binding.pair_code)
         valid, error = rules.validate_order(
@@ -489,7 +540,10 @@ class SimulationEngine:
         resulting_margin = self._resulting_margin(
             account_state, binding, action, price, rules, pair
         )
-        if account_state.cash - fees - resulting_margin < 0:
+        projected_cash = self._cash_after_fill(
+            account_state, binding, action, price, fees, prepaid_fees or Decimal("0")
+        )
+        if projected_cash - resulting_margin < 0:
             raise ValueError("order rejected: insufficient funds after margin and fill fees")
         account_state.cash -= fees
         entry_fees = fees + (prepaid_fees or Decimal("0"))
@@ -562,10 +616,8 @@ class SimulationEngine:
             ) / total
             existing.signed_volume = after
             existing.open_fees += entry_fees
-            if action.stop_loss is not None:
-                existing.stop_loss = action.stop_loss
-            if action.take_profit is not None:
-                existing.take_profit = action.take_profit
+            existing.stop_loss = action.stop_loss
+            existing.take_profit = action.take_profit
             self._record_position(existing, timestamp, price, "INCREASED")
         return existing
 
@@ -588,17 +640,108 @@ class SimulationEngine:
             candidates = [p for p in candidates if p.algorithm_id == binding.id]
         if not candidates:
             raise ValueError("close rejected: no matching open position")
+        if action.volume > sum(abs(p.signed_volume) for p in candidates):
+            raise ValueError("close rejected: requested volume exceeds open position volume")
 
         remaining = action.volume
         for position in list(candidates):
             available = abs(position.signed_volume)
-            quantity = available if remaining == 0 else min(available, remaining)
+            quantity = available if action.volume == 0 else min(available, remaining)
             self._realize_close(position, quantity, price, timestamp)
-            remaining -= quantity
-            if remaining <= 0 and action.volume != 0:
-                break
-        if action.volume > 0 and remaining > 0:
-            raise ValueError("close rejected: requested volume exceeds open position volume")
+            if action.volume != 0:
+                remaining -= quantity
+                if remaining <= 0:
+                    break
+
+    def _matching_position(self, binding: AlgorithmBinding, position_id: UUID) -> _Position:
+        account = self._require_account(binding.account_id)
+        position = next(
+            (
+                p
+                for p in account.positions
+                if p.id == position_id
+                and p.broker_id == binding.broker_id
+                and p.pair_code == binding.pair_code
+            ),
+            None,
+        )
+        if position is None:
+            raise ValueError("position not found for account, broker and pair")
+        return position
+
+    def _split_position(
+        self, binding: AlgorithmBinding, action: TradingAction, bar: BarData
+    ) -> None:
+        account = self._require_account(binding.account_id)
+        if account.configuration.position_mode != PositionMode.HEDGING:
+            raise ValueError("split requires hedging mode")
+        assert action.position_id is not None
+        position = self._matching_position(binding, action.position_id)
+        total = abs(position.signed_volume)
+        remainder = total - action.volume
+        minimum = self._require_rules(binding.broker_id, binding.pair_code).min_volume
+        if action.volume < minimum or remainder < minimum:
+            raise ValueError("split volumes must both meet the minimum volume")
+        direction = Decimal(1) if position.signed_volume > 0 else Decimal(-1)
+        fees = position.open_fees * action.volume / total
+        child = replace(
+            position, id=uuid4(), signed_volume=direction * action.volume, open_fees=fees
+        )
+        position.signed_volume = direction * remainder
+        position.open_fees -= fees
+        account.positions.append(child)
+        self._record_position(position, bar.timestamp, bar.close, "SPLIT", child_id=str(child.id))
+        self._record_position(child, bar.timestamp, bar.close, "OPEN", parent_id=str(position.id))
+
+    def _merge_positions(
+        self, binding: AlgorithmBinding, action: TradingAction, bar: BarData
+    ) -> None:
+        account = self._require_account(binding.account_id)
+        if account.configuration.position_mode != PositionMode.HEDGING:
+            raise ValueError("merge requires hedging mode")
+        assert action.position_id is not None and action.other_position_id is not None
+        first = self._matching_position(binding, action.position_id)
+        second = self._matching_position(binding, action.other_position_id)
+        if first.signed_volume * second.signed_volume < 0:
+            quantity = min(abs(first.signed_volume), abs(second.signed_volume))
+            self._realize_close(first, quantity, bar.close, bar.timestamp, reason="merge")
+            self._realize_close(second, quantity, bar.close, bar.timestamp, reason="merge")
+            survivor = (
+                first
+                if first in account.positions
+                else (second if second in account.positions else None)
+            )
+            if survivor is not None:
+                self._check_position_at_price(survivor, bar.close, bar.timestamp)
+            return
+        total = abs(first.signed_volume) + abs(second.signed_volume)
+        first.entry_price = (
+            abs(first.signed_volume) * first.entry_price
+            + abs(second.signed_volume) * second.entry_price
+        ) / total
+        first.signed_volume += second.signed_volume
+        first.open_fees += second.open_fees
+        first.stop_loss = second.stop_loss
+        first.take_profit = second.take_profit
+        self._record_position(second, bar.timestamp, bar.close, "MERGED", into_id=str(first.id))
+        account.positions.remove(second)
+        self._record_position(first, bar.timestamp, bar.close, "INCREASED", from_id=str(second.id))
+        self._check_position_at_price(first, bar.close, bar.timestamp)
+
+    def _check_position_at_price(
+        self, position: _Position, price: Decimal, timestamp: datetime
+    ) -> bool:
+        is_long = position.signed_volume > 0
+        stop, take = position.stop_loss, position.take_profit
+        reason = None
+        if stop is not None and (price <= stop if is_long else price >= stop):
+            reason = "stop_loss"
+        elif take is not None and (price >= take if is_long else price <= take):
+            reason = "take_profit"
+        if reason is None:
+            return False
+        self._realize_close(position, abs(position.signed_volume), price, timestamp, reason=reason)
+        return True
 
     def _modify_position(
         self, binding: AlgorithmBinding, action: TradingAction, bar: BarData
@@ -975,6 +1118,49 @@ class SimulationEngine:
         if account_state.configuration.position_mode == PositionMode.HEDGING or not found:
             total += rules.calculate_margin_required(action.volume, price, multiplier)
         return total
+
+    def _cash_after_fill(
+        self,
+        account_state: _AccountState,
+        binding: AlgorithmBinding,
+        action: TradingAction,
+        price: Decimal,
+        fees: Decimal,
+        prepaid_fees: Decimal,
+    ) -> Decimal:
+        cash = account_state.cash - fees
+        if account_state.configuration.position_mode != PositionMode.NETTING:
+            return cash
+        existing = next(
+            (
+                p
+                for p in account_state.positions
+                if p.broker_id == binding.broker_id and p.pair_code == binding.pair_code
+            ),
+            None,
+        )
+        if existing is None or existing.signed_volume * action.side >= 0:
+            return cash
+        quantity = min(abs(existing.signed_volume), action.volume)
+        pair = self._require_pair(binding.pair_code)
+        rules = self._require_rules(binding.broker_id, binding.pair_code)
+        direction = Decimal(1) if existing.signed_volume > 0 else Decimal(-1)
+        gross = (
+            (price - existing.entry_price)
+            * quantity
+            * direction
+            * pair.contract_size
+            * pair.multiplying_factor
+        )
+        open_fees = existing.open_fees * quantity / abs(existing.signed_volume)
+        execution_fees = (fees + prepaid_fees) * quantity / action.volume
+        close_fees = self._fees(rules, FeeTiming.ON_CLOSE, quantity, price, pair)
+        taxable = gross - open_fees - execution_fees - close_fees
+        tax = (
+            max(taxable, Decimal("0"))
+            * account_state.configuration.account.tax_regime.withholding_tax_rate
+        )
+        return cash + gross - close_fees - tax
 
     def _last_price(self, position: _Position) -> Decimal:
         bars = self._histories.get((position.broker_id, position.pair_code), [])

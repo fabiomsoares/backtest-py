@@ -45,6 +45,7 @@
               <label>Broker <input name="broker" required maxlength="100" placeholder="Broker identifier"></label>
               <label>Trading pair <input name="trading_pair" required maxlength="100" placeholder="Trading pair identifier"></label>
               <label>Initial balance <input name="initial_balance" type="number" min="0" step="any" value="100000" required></label>
+              <label>Position mode <select name="position_mode"><option value="NETTING">Netting</option><option value="HEDGING">Hedging</option></select></label>
             </div>
             <label class="checkbox"><input name="allow_negative_balance" type="checkbox"> Allow negative balance</label>
             <fieldset>

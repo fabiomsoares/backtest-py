@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from uuid import UUID, uuid4
@@ -26,6 +26,8 @@ class ActionType(Enum):
     CLOSE = "CLOSE"
     MODIFY = "MODIFY"
     CANCEL = "CANCEL"
+    SPLIT = "SPLIT"
+    MERGE = "MERGE"
 
 
 class OrderType(str, Enum):
@@ -64,14 +66,39 @@ class TradingAction:
     order_id: Optional[UUID] = None
     expires_after_bars: Optional[int] = None
     order_type: Optional[OrderType] = None
+    other_position_id: Optional[UUID] = None
 
     def __post_init__(self) -> None:
+        try:
+            volume = self.volume if isinstance(self.volume, Decimal) else Decimal(str(self.volume))
+        except (InvalidOperation, ValueError):
+            raise ValueError("volume must be a finite number") from None
+        object.__setattr__(self, "volume", volume)
         if self.side not in (-1, 1):
             raise ValueError("side must be 1 (long) or -1 (short)")
-        if self.action_type == ActionType.OPEN and self.volume <= 0:
-            raise ValueError("OPEN volume must be positive")
-        if self.action_type == ActionType.CLOSE and self.volume < 0:
-            raise ValueError("CLOSE volume cannot be negative")
+        if not self.volume.is_finite() or self.volume < 0:
+            raise ValueError("volume must be finite and nonnegative")
+        if self.action_type in (ActionType.OPEN, ActionType.SPLIT) and self.volume <= 0:
+            raise ValueError("{} volume must be positive".format(self.action_type.value))
+        if self.action_type == ActionType.SPLIT and self.position_id is None:
+            raise ValueError("SPLIT requires a position_id")
+        if self.action_type == ActionType.MERGE and (
+            self.position_id is None
+            or self.other_position_id is None
+            or self.position_id == self.other_position_id
+        ):
+            raise ValueError("MERGE requires two distinct position IDs")
+        if self.action_type == ActionType.MERGE and self.volume != 0:
+            raise ValueError("MERGE volume must be zero")
+        if self.action_type in (ActionType.SPLIT, ActionType.MERGE) and (
+            self.limit_price is not None
+            or self.order_id is not None
+            or self.order_type is not None
+            or self.expires_after_bars is not None
+            or self.stop_loss is not None
+            or self.take_profit is not None
+        ):
+            raise ValueError("SPLIT and MERGE do not accept order or protection fields")
         for name in ("limit_price", "stop_loss", "take_profit"):
             value = getattr(self, name)
             if value is not None and (not value.is_finite() or value <= 0):

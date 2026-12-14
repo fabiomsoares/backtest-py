@@ -195,8 +195,7 @@ GitHub by default; change `GIT_REF` to a published branch, tag, or commit as
 needed. Push the changes to that ref first—Colab cannot access local,
 uncommitted edits. The notebook uses the same validated Parquet loader and
 causal runner as the web workspace. This smoke test covers only one-bar
-momentum and does not validate the still-unsupported split, partial, or
-resting-order workflows.
+momentum; it does not exercise all position and resting-order workflows.
 
 The workspace uses a restricted Python-like DSL interpreted without `exec`.
 Its entry point is `def on_bar(bar, state):`; unsupported Python syntax is
@@ -206,26 +205,54 @@ other minute timeframes are built incrementally from completed source bars;
 incomplete aggregates are exposed as partial bars and are not treated as
 completed bars. Timeframe buckets currently align to UTC.
 
-The runnable workspace path currently supports market `createPosition` and
-full-position `closePosition` actions, plus position stop/take protection and
-stop-only/take-only `modifyPosition`, from an edited one-bar-momentum setup.
-Actions fill at the first available open at or after the signal; same-bar stop
-and take touches resolve conservatively in favor of the stop. Split actions,
-resting limit orders, partial closes, and the other catalogue algorithms are
-not yet supported by this runner. The result stores
-order status records, position marks and unrealized P&L in the run's JSON
-snapshot; it does not create separate normalized order/position tables. No
-slippage, spread or automatic liquidation is modeled. When negative balances
-are not allowed, entries lacking available margin are rejected.
+Choose `NETTING` (the default) or `HEDGING` in the setup. Netting keeps one
+position per account, broker and pair: same-direction fills increase its
+volume at the weighted-average entry; opposing fills close the existing
+exposure and open any excess in the other direction. Incoming protection
+replaces the old stop and take on an increase, including clearing omitted
+levels. An already-crossed level closes at the current execution price.
+When calling `run_momentum` directly, pass
+`position_mode=PositionMode.HEDGING` to select hedging.
+
+Hedging keeps fills separate. In either engine, an algorithm may split a
+hedged position with `splitPosition(positionId=..., size=...)`, or merge
+two with `mergePositions(positionId=..., otherPositionId=...)`. Splits
+inherit entry and protection. Same-direction merges use a weighted entry and
+the second position's protection; opposite-direction merges close the matched
+quantities of both positions at the current price, charging normal closing
+fees and realizing P&L and tax. Any remaining position keeps its protection.
+Splits and merges require distinct, valid positions for the same account,
+broker and pair; both split quantities must be positive.
+
+The workspace DSL supports market and limit `createPosition`, partial or full
+`closePosition`, `modifyPosition`, and partial or full `cancelOrder` for
+resting limits. A cancellation size of zero cancels the entire remaining
+order. `cancelPosition` remains an alias for closing a position. Limits are
+filled at a favorable opening price or at their limit when touched; after an
+intrabar fill, a same-bar stop takes precedence and a take is considered only
+at the close. Intrabar fills are recorded at the completed bar's timestamp.
+Market actions execute at the first available open after the decision. Stop
+and take touches that cannot be ordered resolve in favor of the stop.
+Limit, stop and take execution models do not include slippage or spread.
+The general simulator retains paid creation fees on cancellation and charges
+configured cancellation fees on the cancelled volume. The workspace's linear
+fee model has no separate creation or cancellation fee.
+
+The result stores order status records, position marks and unrealized P&L in
+the run's JSON snapshot; it does not create separate normalized order/position
+tables. `open_positions` contains all remaining positions; the legacy
+`open_position` is populated only when exactly one remains. No automatic
+liquidation is modeled. When negative balances are not allowed, entries
+lacking available margin are rejected.
 Market positions are recorded as open when filled; subsequent bar-close marks
 precede any next-open execution at the same timestamp. Existing run snapshots
 are not rewritten; rerun a backtest to generate corrected position history.
 
 In the DSL, `price=None` means market and ignores `limit`; a priced action must
 specify `limit=LIMIT`, `STOP` or `LIMITSTOP`. Trading rules include an
-`allows_limit_orders` capability. The editor can validate and save these
-priced actions, but executing priced actions and split/modify/cancel order
-workflows in the workspace still requires engine support.
+`allows_limit_orders` capability. The runner executes `LIMIT` orders when
+allowed; priced `STOP` and `LIMITSTOP`, and order modification or splitting,
+remain unsupported.
 
 Tax starts each run with no pre-existing carried losses or withholding credit.
 Daily withholding applies to positive daily net realized P&L after fees.

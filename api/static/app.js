@@ -259,6 +259,7 @@ async function loadRuns(reset = true) {
             addText(visual, "pre", JSON.stringify({
               rejected_orders: full.result.order_history.filter(order => order.status.startsWith("rejected")).length,
               open_position: full.result.open_position,
+              open_positions: full.result.open_positions,
               pending_orders: full.result.order_history.filter(order => order.status === "pending"),
               tax_pending: full.result.tax_pending,
               tax_settlements: full.result.tax_settlements,
