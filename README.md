@@ -194,8 +194,40 @@ repeats this case in Colab. It installs the `development-refactor` branch from
 GitHub by default; change `GIT_REF` to a published branch, tag, or commit as
 needed. Push the changes to that ref first—Colab cannot access local,
 uncommitted edits. The notebook uses the same validated Parquet loader and
-causal runner as the web workspace. This smoke test covers only one-bar
-momentum; it does not exercise all position and resting-order workflows.
+causal runner as the web workspace. It also runs scripted netting and hedging
+lifecycle examples on twelve historical M5 bars, with a separate gross P&L
+calculation. Those examples select actions using the chosen window and are
+fixtures, not predictive strategies or external validation.
+
+#### Optional MT5 reference
+
+The notebook can compare its **original netting M15 momentum baseline** with
+independently generated MT5 results. The enhanced lifecycle and hedging cases
+are not covered by this MT5 reference. Compile
+[`examples/mt5_win_momentum_reference.mq5`](examples/mt5_win_momentum_reference.mq5)
+in MetaEditor, then run it in the MT5 Strategy Tester on the matching WIN
+symbol, M5 timeframe, a netting account, and the intended generated-tick mode.
+Set the EA's `RangeStart` and exclusive `RangeEnd` to the notebook period in
+**broker-server time**. Run the tester beyond the range until the first tick
+after `RangeEnd`, including across weekends if necessary. Check the Experts
+log for `error=false` and `reached range end=true`. The EA writes
+`backtest_m5_bars.csv` and `backtest_deals.csv` to the MT5 Common Files
+directory shown in the log. It is restricted to the tester, not live trading.
+
+Upload both files to Colab, set their paths and the verified server UTC offset
+in the last notebook cell, and execute it. The comparison requires the
+unmodified one-bar-momentum source, netting, M15 signals and volume 1. It checks
+full M5 bar coverage and OHLC, ordered market fills, prices, volumes, timestamps
+and gross realized P&L; MT5 commission and swap are reported separately.
+An empty or missing deal export is not a successful validation. A mismatch
+must be investigated, not automatically treated as an engine defect: MT5 may
+use different chart prices, bid/ask spread, execution rules, or generated
+intrabar ticks. MT5's
+[tick-generation documentation](https://www.mql5.com/en/book/automation/tester/tester_ticks)
+explains its modes. Run both systems on the same history and verify the
+effective server offset throughout the period; the comparison currently
+accepts one fixed offset. The MQL5 reference requires an MT5 tester run and
+has not been compiled or executed by this Python test suite.
 
 The workspace uses a restricted Python-like DSL interpreted without `exec`.
 Its entry point is `def on_bar(bar, state):`; unsupported Python syntax is
