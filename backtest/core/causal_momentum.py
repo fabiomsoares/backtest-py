@@ -165,6 +165,7 @@ def run_momentum(
             order.record.update(
                 status="cancelled", cancelled_at=timestamp.isoformat(), reason="position_opened"
             )
+            mark_pending(order.record, timestamp, "CANCELLED", reason="position_opened")
         resting.clear()
 
     def apply_settlements(items: Sequence[TaxSettlement]) -> None:
@@ -248,6 +249,25 @@ def run_momentum(
             }
         )
 
+    def mark_pending(
+        record: Dict[str, Any], timestamp: datetime, status: str, **details: Any
+    ) -> None:
+        positions.append(
+            {
+                "timestamp": timestamp.isoformat(),
+                "position_id": record["position_id"],
+                "order_id": record["order_id"],
+                "status": status,
+                "signed_volume": str(Decimal(record["size"]) * record["direction"]),
+                "entry_price": record.get("limit_price"),
+                "current_price": None,
+                "unrealized_pnl": None,
+                "stop_loss": record.get("stop_loss"),
+                "take_profit": record.get("take_profit"),
+                **details,
+            }
+        )
+
     def close_position(
         position: _Position, quantity: Decimal, price: Decimal, timestamp: datetime, reason: str
     ) -> None:
@@ -259,6 +279,27 @@ def run_momentum(
         net = gross - fees
         apply_settlements(ledger.record(timestamp, net))
         cash += net
+        if reason in ("stop_loss", "take_profit"):
+            orders.append(
+                {
+                    "order_id": str(uuid4()),
+                    "action": "CLOSE",
+                    "created_at": timestamp.isoformat(),
+                    "checked_at": timestamp.isoformat(),
+                    "filled_at": timestamp.isoformat(),
+                    "status": "filled",
+                    "position_id": str(position.id),
+                    "size": str(quantity),
+                    "direction": -position.side,
+                    "price": str(price),
+                    "reason": reason,
+                    "order_type": (
+                        "STOP"
+                        if reason == "stop_loss" or not rules.allows_limit_orders
+                        else "LIMIT"
+                    ),
+                }
+            )
         trades.append(
             {
                 "position_id": str(position.id),
@@ -353,18 +394,20 @@ def run_momentum(
         projected_equity = cash + realized + current_pnl - removed_unrealized
         if not allow_negative_balance and projected_equity < resulting_margin:
             record["status"] = "rejected_insufficient_margin"
+            mark_pending(record, timestamp, "REJECTED", reason="insufficient_margin")
             return None
         if opposite and existing is not None:
             close_position(existing, closing, price, timestamp, "signal")
             remaining = action.volume - closing
             if remaining == 0:
+                mark_pending(record, timestamp, "FILLED", filled_position_id=str(existing.id))
                 record["position_id"] = str(existing.id)
                 return existing if existing in open_positions else None
             action = replace(action, volume=remaining)
             existing = None
         if existing is None:
             position = _Position(
-                uuid4(),
+                UUID(record["position_id"]),
                 price,
                 timestamp,
                 action.volume,
@@ -373,7 +416,7 @@ def run_momentum(
                 action.take_profit,
             )
             open_positions.append(position)
-            mark(position, timestamp, price, "OPEN")
+            mark(position, timestamp, price, "OPEN", order_id=record["order_id"])
         else:
             total = existing.volume + action.volume
             existing.entry_price = (
@@ -382,7 +425,8 @@ def run_momentum(
             existing.volume = total
             existing.stop_loss, existing.take_profit = action.stop_loss, action.take_profit
             position = existing
-            mark(position, timestamp, price, "INCREASED")
+            mark_pending(record, timestamp, "FILLED", filled_position_id=str(position.id))
+            mark(position, timestamp, price, "INCREASED", order_id=record["order_id"])
         record["position_id"] = str(position.id)
         return position
 
@@ -402,6 +446,13 @@ def run_momentum(
                 validate_protection(action, action.limit_price)
                 resting.append(_RestingOrder(UUID(record["order_id"]), action, timestamp, record))
                 record["limit_price"] = str(action.limit_price)
+                record["stop_loss"] = (
+                    str(action.stop_loss) if action.stop_loss is not None else None
+                )
+                record["take_profit"] = (
+                    str(action.take_profit) if action.take_profit is not None else None
+                )
+                mark_pending(record, timestamp, "PENDING")
                 return
             if execution_policy is not None:
                 action = execution_policy.prepare_fill(action, price)
@@ -418,14 +469,29 @@ def run_momentum(
             if cancelled > order.action.volume:
                 raise ValueError("cancel rejected: requested volume exceeds pending order volume")
             remaining = order.action.volume - cancelled
+            record.update(
+                position_id=order.record["position_id"],
+                target_order_id=str(order.id),
+                reason="requested",
+            )
             record["cancelled_volume"] = str(cancelled)
             record["remaining_volume"] = str(remaining)
             if remaining:
                 order.action = replace(order.action, volume=remaining)
                 order.record["size"] = str(remaining)
+                mark_pending(
+                    order.record,
+                    timestamp,
+                    "PARTIALLY_CANCELLED",
+                    cancelled_volume=str(cancelled),
+                    reason="requested",
+                )
             else:
                 resting.remove(order)
-                order.record["status"] = "cancelled"
+                order.record.update(
+                    status="cancelled", cancelled_at=timestamp.isoformat(), reason="requested"
+                )
+                mark_pending(order.record, timestamp, "CANCELLED", reason="requested")
         elif action.action_type == ActionType.CLOSE:
             if not any(p.id == action.position_id for p in open_positions) and any(
                 row["position_id"] == str(action.position_id) and row["status"] == "CLOSED"
@@ -437,6 +503,12 @@ def run_momentum(
             quantity = action.volume or position.volume
             if quantity > position.volume:
                 raise ValueError("close rejected: requested volume exceeds open position volume")
+            record.update(
+                size=str(quantity),
+                direction=-position.side,
+                reason="algorithm",
+                order_type="MARKET",
+            )
             close_position(position, quantity, price, timestamp, "algorithm")
             position = None
         elif action.action_type == ActionType.MODIFY:
@@ -549,7 +621,12 @@ def run_momentum(
                     and order.bars_waited >= order.action.expires_after_bars
                 ):
                     resting.remove(order)
-                    order.record["status"] = "expired"
+                    order.record.update(
+                        status="expired",
+                        cancelled_at=moment.timestamp.isoformat(),
+                        reason="expired",
+                    )
+                    mark_pending(order.record, moment.timestamp, "CANCELLED", reason="expired")
             completed = {
                 name: aggregator.add(event.bar) for name, aggregator in aggregators.items()
             }
@@ -618,11 +695,27 @@ def run_momentum(
                     "action": action.action_type.value,
                     "created_at": moment.timestamp.isoformat(),
                     "status": "pending",
-                    "position_id": str(action.position_id) if action.position_id else None,
+                    "position_id": (
+                        str(uuid4())
+                        if action.action_type == ActionType.OPEN
+                        else str(action.position_id) if action.position_id else None
+                    ),
                     "size": str(action.volume),
                     "direction": action.side,
                 }
+                if action.action_type == ActionType.OPEN:
+                    record.update(
+                        limit_price=(
+                            str(action.limit_price) if action.limit_price is not None else None
+                        ),
+                        stop_loss=str(action.stop_loss) if action.stop_loss is not None else None,
+                        take_profit=(
+                            str(action.take_profit) if action.take_profit is not None else None
+                        ),
+                    )
                 orders.append(record)
+                if action.action_type == ActionType.OPEN:
+                    mark_pending(record, moment.timestamp, "PENDING")
                 queued.append((action, record))
         if moment.closes and last_price is not None:
             for position in open_positions:

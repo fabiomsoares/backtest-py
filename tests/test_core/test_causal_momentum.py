@@ -16,7 +16,7 @@ from backtest.models.financial_entities import (
     TradingPair,
 )
 from backtest.models.market_data import BarData, TimeFrame, TimeUnit
-from backtest.models.simulation import PositionMode
+from backtest.models.simulation import ActionType, Algorithm, PositionMode, TradingAction
 from backtest.strategies.parity_momentum import ParityMomentumAlgorithm
 
 
@@ -127,7 +127,7 @@ def test_position_history_marks_previous_close_before_next_open_fill():
     ]
 
     result = execute(bars, start + timedelta(minutes=3))
-    history = result["position_history"]
+    history = [row for row in result["position_history"] if row["status"] != "PENDING"]
 
     assert [row["status"] for row in history] == ["OPEN", "OPEN", "CLOSED"]
     assert [row["timestamp"] for row in history] == [
@@ -138,6 +138,15 @@ def test_position_history_marks_previous_close_before_next_open_fill():
     assert [row["current_price"] for row in history] == ["120", "130", "140"]
     assert history[1]["unrealized_pnl"] == "2"
     assert len({row["position_id"] for row in history}) == 1
+    pending = result["position_history"][0]
+    assert pending["status"] == "PENDING"
+    assert pending["position_id"] == history[0]["position_id"]
+    close_order = next(row for row in result["order_history"] if row["status"] == "filled"
+                       and row["action"] == "CLOSE")
+    assert close_order["position_id"] == history[0]["position_id"]
+    assert close_order["reason"] == "algorithm"
+    assert close_order["direction"] == -1
+    assert close_order["price"] == "140"
 
 
 @pytest.mark.parametrize(
@@ -190,10 +199,20 @@ def test_parity_limit_orders_cancel_others_and_choose_stop_on_ambiguous_bar():
     first, second = result["order_history"][:2]
     assert first["limit_price"] == "90" and first["status"] == "filled"
     assert second["status"] == "cancelled" and second["reason"] == "position_opened"
+    cancelled = [row for row in result["position_history"]
+                 if row["position_id"] == second["position_id"]]
+    assert [row["status"] for row in cancelled] == ["PENDING", "PENDING", "CANCELLED"]
+    assert cancelled[-1]["reason"] == "position_opened"
+    assert cancelled[-1]["timestamp"] == second["cancelled_at"]
     assert len(result["trades"]) == 1
     assert result["trades"][0]["entry_price"] == "90"
     assert result["trades"][0]["exit_price"] == "85"
     assert result["trades"][0]["reason"] == "stop_loss"
+    close = next(row for row in result["order_history"] if row["action"] == "CLOSE")
+    assert (close["reason"], close["order_type"], close["price"], close["direction"]) == (
+        "stop_loss", "STOP", "85", -1
+    )
+    assert close["position_id"] == first["position_id"]
 
 
 def test_parity_market_fill_cancels_pending_and_protection_uses_actual_open():
@@ -214,6 +233,71 @@ def test_parity_market_fill_cancels_pending_and_protection_uses_actual_open():
     assert market_order["status"] == "filled" and market_order["price"] == "105"
     assert result["open_position"]["stop_loss"] == Decimal("100")
     assert result["open_position"]["take_profit"] == Decimal("120")
+
+
+@pytest.mark.parametrize("outcome", ["pending", "requested", "expired"])
+def test_unfilled_position_lifecycle_records_cancellation_or_pending(outcome):
+    class LimitOnce(Algorithm):
+        def on_bar(self, state):
+            if len(state.history) == 1:
+                return (
+                    TradingAction(
+                        ActionType.OPEN, Decimal("1"), limit_price=Decimal("90"),
+                        expires_after_bars=1 if outcome == "expired" else None,
+                    ),
+                )
+            if outcome == "requested" and state.pending_orders:
+                return (TradingAction(ActionType.CANCEL, order_id=state.pending_orders[0].id),)
+            return ()
+
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [bar(start + timedelta(minutes=i), "100", "100") for i in range(3)]
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=3), True,
+        custom_algorithm=LimitOnce(),
+    )
+    order = result["order_history"][0]
+    lifecycle = [row for row in result["position_history"] if row["position_id"] == order["position_id"]]
+    assert lifecycle[0]["status"] == "PENDING"
+    if outcome == "pending":
+        assert lifecycle[-1]["status"] == "PENDING"
+        assert order["status"] == "pending"
+    else:
+        assert lifecycle[-1]["status"] == "CANCELLED"
+        assert lifecycle[-1]["reason"] == outcome
+        assert lifecycle[-1]["timestamp"] == order["cancelled_at"]
+        if outcome == "requested":
+            cancel = next(row for row in result["order_history"] if row["action"] == "CANCEL")
+            assert cancel["target_order_id"] == order["order_id"]
+            assert cancel["position_id"] == order["position_id"]
+    assert result["trades"] == []
+
+
+@pytest.mark.parametrize("allows_limit, order_type", [(True, "LIMIT"), (False, "STOP")])
+def test_take_profit_close_order_records_execution(allows_limit, order_type):
+    start = datetime(2025, 1, 2, 12, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        bar(start + timedelta(minutes=1), "100", "106"),
+    ]
+    source = """def on_bar(bar, state):
+    if bar.close == 101:
+        createPosition(size=1, direction=LONG, take=105)
+"""
+    account, pair, rules, policy = setup()
+    rules = LinearExecutionRules(
+        rules.tick_size, rules.tick_value, rules.margin_per_contract,
+        rules.round_trip_fee_per_contract, allows_limit,
+    )
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=2), True, source
+    )
+    close = next(order for order in result["order_history"] if order["action"] == "CLOSE")
+    trade = result["trades"][0]
+    assert (close["reason"], close["order_type"], close["price"]) == ("take_profit", order_type, "105")
+    assert close["position_id"] == trade["position_id"]
+    assert close["filled_at"] == trade["timestamp"]
 
 
 def test_parity_m15_signal_uses_next_m1_open_and_gap_fill_for_protection():
@@ -246,7 +330,7 @@ def test_position_history_records_one_open_when_next_bar_follows_gap():
     bars = [bar(start, "100", "110"), bar(start + timedelta(minutes=3), "120", "130")]
 
     result = execute(bars, start + timedelta(minutes=4))
-    history = result["position_history"]
+    history = [row for row in result["position_history"] if row["status"] != "PENDING"]
 
     assert [(row["timestamp"], row["status"], row["current_price"]) for row in history] == [
         ((start + timedelta(minutes=3)).isoformat(), "OPEN", "120"),
@@ -259,6 +343,8 @@ def test_zero_balance_rejects_margin_unless_negative_allowed():
     bars = [bar(start, "100", "110"), bar(start + timedelta(minutes=1), "120", "130")]
     result = execute(bars, start + timedelta(minutes=2), allow_negative=False)
     assert result["order_history"][0]["status"] == "rejected_insufficient_margin"
+    assert [row["status"] for row in result["position_history"]][:2] == ["PENDING", "REJECTED"]
+    assert result["position_history"][1]["reason"] == "insufficient_margin"
     assert result["open_position"] is None
     result = execute(bars, start + timedelta(minutes=2), allow_negative=True)
     assert result["balance_history"][1]["available"] == "-155"
@@ -316,6 +402,17 @@ def test_netting_increase_and_reverse_realize_quantity_at_next_open():
     assert result["open_position"]["side"] == -1
     assert Decimal(result["open_position"]["volume"]) == 1
     assert result["open_position"]["entry_price"] == Decimal("130")
+    increase = result["order_history"][1]
+    pending = next(
+        row for row in result["position_history"]
+        if row.get("order_id") == increase["order_id"] and row["status"] == "PENDING"
+    )
+    merged = next(
+        row for row in result["position_history"]
+        if row["position_id"] == pending["position_id"] and row["status"] == "FILLED"
+    )
+    assert merged["filled_position_id"] == increase["position_id"] == trade["position_id"]
+    assert result["order_history"][2]["position_id"] == result["open_position"]["id"]
 
 
 def test_hedging_split_and_opposite_merge_realize_both_sides():
@@ -397,6 +494,12 @@ def test_pending_limit_partial_cancel_and_intrabar_stop_are_causal():
     )
     assert result["order_history"][0]["status"] == "filled"
     assert result["order_history"][1]["remaining_volume"] == "1"
+    history = [row for row in result["position_history"]
+               if row["position_id"] == result["order_history"][0]["position_id"]]
+    assert "PARTIALLY_CANCELLED" in [row["status"] for row in history]
+    assert next(row for row in history if row["status"] == "PARTIALLY_CANCELLED")[
+        "cancelled_volume"
+    ] == "1"
     assert result["trades"][0]["reason"] == "stop_loss"
     assert Decimal(result["trades"][0]["volume"]) == 1
     assert Decimal(result["trades"][0]["entry_price"]) == 90
@@ -600,8 +703,9 @@ def test_dsl_position_protection_uses_stop_first_when_both_levels_trade(
 
     assert result["trades"][0]["reason"] == "stop_loss"
     assert result["trades"][0]["exit_price"] == "95"
-    assert result["position_history"][0]["stop_order_type"] == "STOP"
-    assert result["position_history"][0]["take_profit_order_type"] == expected_take_type
+    opened = next(row for row in result["position_history"] if row["status"] == "OPEN")
+    assert opened["stop_order_type"] == "STOP"
+    assert opened["take_profit_order_type"] == expected_take_type
     assert result["position_history"][-1]["status"] == "CLOSED"
 
 
