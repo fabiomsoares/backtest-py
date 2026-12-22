@@ -12,6 +12,8 @@ def study():
     notebook_path = Path(__file__).resolve().parents[1] / "examples" / "win_channel_eod_study.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == "study-functions")
+    if isinstance(source, list):
+        source = "".join(source)
     namespace = {"np": np, "pd": pd}
     exec(compile(source, str(notebook_path), "exec"), namespace)
     return namespace
@@ -83,3 +85,52 @@ def test_query_filters_time_score_and_date(study, bars):
     ).empty
     with pytest.raises(ValueError, match="Lookback not present"):
         study["select_observations"](dataset, 999, 0, 0.1, time(16, 30))
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_query_plots_both_distributions_and_reports_raw_statistics(monkeypatch, count):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    path = Path(__file__).resolve().parents[1] / "examples" / "win_channel_eod_study.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == "query")
+    if isinstance(source, list):
+        source = "".join(source)
+    sample = pd.DataFrame(
+        {
+            "low_change": [-10, -30][:count],
+            "high_change": [20, 40][:count],
+            "decision_time": pd.to_datetime(["2026-01-01", "2026-01-02"][:count]),
+        }
+    )
+    displayed = []
+    monkeypatch.setattr(plt, "show", lambda: None)
+    namespace = {
+        "time": time,
+        "dataset": sample,
+        "select_observations": lambda *args: sample,
+        "np": np,
+        "plt": plt,
+        "display": displayed.append,
+    }
+    try:
+        exec(compile(source, str(path), "exec"), namespace)
+        summary = displayed[0]
+        assert summary.loc["expectation (mean)", "low_change"] == sample["low_change"].mean()
+        assert summary.loc["expectation (mean)", "high_change"] == sample["high_change"].mean()
+        if count == 1:
+            assert pd.isna(summary.loc["sample standard deviation", "low_change"])
+        else:
+            assert summary.loc["sample standard deviation", "low_change"] == pytest.approx(
+                np.sqrt(200)
+            )
+        ax = namespace["fig"].axes[0]
+        assert len(namespace["fig"].axes) == 1
+        assert len(ax.patches) == 60
+        assert ax.lines[0].get_xdata()[0] == sample["low_change"].mean()
+        assert ax.lines[1].get_xdata()[0] == sample["high_change"].mean()
+    finally:
+        plt.close(namespace.get("fig"))
