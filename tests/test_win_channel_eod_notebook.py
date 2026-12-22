@@ -135,6 +135,69 @@ def test_grid_applies_both_date_filters_and_validates_workers(grid, bars):
         grid(*args, workers=0)
 
 
+@pytest.fixture
+def plot_grid_heatmaps():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    path = Path(__file__).resolve().parents[1] / "examples" / "win_channel_eod_study.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == "heatmap-functions")
+    namespace = {"np": np, "plt": plt}
+    exec(compile("".join(source), str(path), "exec"), namespace)
+    return namespace["plot_grid_heatmaps"]
+
+
+def test_heatmaps_encode_expectation_spread_and_count(plot_grid_heatmaps):
+    import matplotlib.colors as colors
+    import matplotlib.pyplot as plt
+
+    grid = pd.DataFrame(
+        {
+            "lookback": [10] * 5,
+            "score": [-1, -0.5, 0, 0.5, 1],
+            "occurrences": [2, 10, 5, 1, 0],
+            "low_expectation": [-10, -10, -5, -8, np.nan],
+            "high_expectation": [10, 10, 15, 12, np.nan],
+            "low_std": [0, 100, 50, np.nan, np.nan],
+            "high_std": [0, 100, 50, np.nan, np.nan],
+        }
+    )
+    fig, axes = plot_grid_heatmaps(grid)
+    try:
+        for ax, hue in zip(axes, [0, 1 / 3]):
+            rgba = np.asarray(ax.images[0].get_array())
+            hsv = colors.rgb_to_hsv(rgba[..., :3])
+            assert hsv[0, 0, 0] == pytest.approx(hue)
+            assert hsv[0, 0, 1] > hsv[1, 0, 1]
+            assert hsv[2, 0, 2] > hsv[0, 0, 2]
+            assert rgba[0, 0, 3] < rgba[1, 0, 3]
+            assert rgba[4, 0, 3] == 0
+            assert hsv[3, 0, 1] == 0
+            assert ax.collections[0].get_offsets().shape[0] == 1
+    finally:
+        plt.close(fig)
+
+
+def test_heatmaps_accept_grid_with_no_matches(plot_grid_heatmaps):
+    import matplotlib.pyplot as plt
+
+    grid = pd.DataFrame(
+        {
+            "lookback": [10], "score": [0], "occurrences": [0],
+            "low_expectation": [np.nan], "high_expectation": [np.nan],
+            "low_std": [np.nan], "high_std": [np.nan],
+        }
+    )
+    fig, axes = plot_grid_heatmaps(grid)
+    try:
+        assert all(ax.images[0].get_array()[0, 0, 3] == 0 for ax in axes)
+    finally:
+        plt.close(fig)
+
+
 @pytest.mark.parametrize("count", [1, 2])
 def test_query_plots_both_distributions_and_reports_raw_statistics(monkeypatch, count):
     import matplotlib
