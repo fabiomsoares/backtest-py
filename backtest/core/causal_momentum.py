@@ -3,7 +3,7 @@
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 from uuid import UUID, uuid4
 
 from backtest.core.market_clock import ScheduledEvent, market_clock
@@ -13,6 +13,7 @@ from backtest.models.financial_entities import Account, TradingPair
 from backtest.models.market_data import BarData
 from backtest.models.simulation import (
     ActionType,
+    Algorithm,
     AlgorithmStartState,
     AlgorithmState,
     BalanceSnapshot,
@@ -43,6 +44,16 @@ class LinearExecutionRules:
                 raise ValueError("margin and fee must be nonnegative and finite")
         if not isinstance(self.allows_limit_orders, bool):
             raise ValueError("allows_limit_orders must be a boolean")
+
+
+class ExecutionPolicy(Protocol):
+    """Prepare entries at the next base-bar open and protections at the actual fill."""
+
+    cancel_pending_on_fill: bool
+
+    def prepare_order(self, action: TradingAction, open_price: Decimal) -> TradingAction: ...
+
+    def prepare_fill(self, action: TradingAction, fill_price: Decimal) -> TradingAction: ...
 
 
 @dataclass
@@ -77,8 +88,15 @@ def run_momentum(
     algorithm_source: Optional[str] = None,
     working_timeframe_minutes: Optional[int] = None,
     position_mode: PositionMode = PositionMode.NETTING,
+    *,
+    custom_algorithm: Optional[Algorithm] = None,
+    execution_policy: Optional[ExecutionPolicy] = None,
 ) -> Dict[str, Any]:
-    """Run completed-bar decisions at subsequent opens, retaining final exposure."""
+    """Run completed-bar decisions at subsequent opens, retaining final exposure.
+
+    An execution policy can prepare open actions and cancel other resting orders
+    after a successful entry. Intrabar fills are recorded at the base-bar close.
+    """
     if not bars:
         raise ValueError("the selected period contains no bars")
     if end.tzinfo is None or end.utcoffset() is None:
@@ -103,11 +121,14 @@ def run_momentum(
         if not bar.volume.is_finite() or bar.volume < 0:
             raise ValueError("bar volume must be nonnegative and finite")
 
-    algorithm = (
-        DSLAlgorithm(algorithm_source)
-        if algorithm_source is not None
-        else OneBarMomentumAlgorithm()
-    )
+    if custom_algorithm is not None and algorithm_source is not None:
+        raise ValueError("provide either custom_algorithm or algorithm_source, not both")
+    if custom_algorithm is not None:
+        algorithm = custom_algorithm
+    elif algorithm_source is not None:
+        algorithm = DSLAlgorithm(algorithm_source)
+    else:
+        algorithm = OneBarMomentumAlgorithm()
     working_minutes = (
         bars[0].timeframe.multiplier
         if working_timeframe_minutes is None
@@ -138,6 +159,13 @@ def run_momentum(
     balances: List[Dict[str, Any]] = []
     settlements: List[Dict[str, Any]] = []
     ledger = TaxLedger(tax_policy)
+
+    def cancel_resting(timestamp: datetime) -> None:
+        for order in resting:
+            order.record.update(
+                status="cancelled", cancelled_at=timestamp.isoformat(), reason="position_opened"
+            )
+        resting.clear()
 
     def apply_settlements(items: Sequence[TaxSettlement]) -> None:
         nonlocal cash
@@ -364,6 +392,8 @@ def run_momentum(
         record["checked_at"], record["price"] = timestamp.isoformat(), str(price)
         position: Optional[_Position] = None
         if action.action_type == ActionType.OPEN:
+            if execution_policy is not None:
+                action = execution_policy.prepare_order(action, price)
             if action.limit_price is not None:
                 if not rules.allows_limit_orders:
                     raise ValueError("limit orders are forbidden by trading rules")
@@ -373,9 +403,13 @@ def run_momentum(
                 resting.append(_RestingOrder(UUID(record["order_id"]), action, timestamp, record))
                 record["limit_price"] = str(action.limit_price)
                 return
+            if execution_policy is not None:
+                action = execution_policy.prepare_fill(action, price)
             position = fill_open(action, price, timestamp, record)
             if record["status"] == "rejected_insufficient_margin":
                 return
+            if execution_policy is not None and execution_policy.cancel_pending_on_fill:
+                cancel_resting(timestamp)
         elif action.action_type == ActionType.CANCEL:
             order = next((item for item in resting if item.id == action.order_id), None)
             if order is None:
@@ -463,11 +497,18 @@ def run_momentum(
     def fill_limit(
         order: _RestingOrder, price: Decimal, timestamp: datetime, bar: Optional[BarData] = None
     ) -> None:
-        position = fill_open(order.action, price, timestamp, order.record)
+        action = (
+            execution_policy.prepare_fill(order.action, price)
+            if execution_policy is not None
+            else order.action
+        )
+        position = fill_open(action, price, timestamp, order.record)
         resting.remove(order)
         if order.record["status"] == "rejected_insufficient_margin":
             return
         order.record.update(status="filled", filled_at=timestamp.isoformat(), price=str(price))
+        if execution_policy is not None and execution_policy.cancel_pending_on_fill:
+            cancel_resting(timestamp)
         if position is not None and not at_price(position, price, timestamp) and bar is not None:
             bar_exit(position, bar, timestamp, intrabar_fill=True)
 
@@ -492,6 +533,8 @@ def run_momentum(
                 bar_exit(position, event.bar, moment.timestamp)
             last_price = event.bar.close
             for order in list(resting):
+                if order not in resting:
+                    continue
                 order.bars_waited += 1
                 touched = (
                     event.bar.low <= order.action.limit_price
@@ -595,6 +638,8 @@ def run_momentum(
                 for action, record in actions:
                     execute(action, record, event.price, moment.timestamp)
                 for order in list(resting):
+                    if order not in resting:
+                        continue
                     assert order.action.limit_price is not None
                     touched = (
                         event.price <= order.action.limit_price

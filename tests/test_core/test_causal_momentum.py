@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,7 @@ from backtest.models.financial_entities import (
 )
 from backtest.models.market_data import BarData, TimeFrame, TimeUnit
 from backtest.models.simulation import PositionMode
+from backtest.strategies.parity_momentum import ParityMomentumAlgorithm
 
 
 def setup():
@@ -136,6 +138,107 @@ def test_position_history_marks_previous_close_before_next_open_fill():
     assert [row["current_price"] for row in history] == ["120", "130", "140"]
     assert history[1]["unrealized_pnl"] == "2"
     assert len({row["position_id"] for row in history}) == 1
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "opening", "closing", "expected_side", "is_limit"),
+    [
+        ("2026-12-01T12:00:00+00:00", "100", "99", -1, False),
+        ("2026-12-02T13:00:00+00:00", "100", "101", 1, True),
+        ("2026-12-01T12:00:00+00:00", "100", "101", None, None),
+        ("2026-12-02T13:00:00+00:00", "100", "100", None, None),
+    ],
+)
+def test_parity_strategy_uses_local_day_hour_and_completed_candle(
+    timestamp, opening, closing, expected_side, is_limit
+):
+    strategy = ParityMomentumAlgorithm(
+        timezone(timedelta(hours=-3)), Decimal("10"), Decimal("5"), Decimal("15")
+    )
+    state = SimpleNamespace(
+        timestamp=datetime.fromisoformat(timestamp),
+        current_bar=SimpleNamespace(open=Decimal(opening), close=Decimal(closing)),
+        positions=(),
+        parameters={"volume": Decimal("1")},
+    )
+    actions = tuple(strategy.on_bar(state))
+    if expected_side is None:
+        assert actions == ()
+    else:
+        assert actions[0].side == expected_side
+        assert actions[0].metadata["parity_limit"] is is_limit
+        state.positions = (object(),)
+        assert tuple(strategy.on_bar(state)) == ()
+
+
+def test_parity_limit_orders_cancel_others_and_choose_stop_on_ambiguous_bar():
+    start = datetime(2026, 12, 2, 10, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        bar(start + timedelta(minutes=1), "100", "101"),
+        BarData(
+            "WIN", TimeFrame(TimeUnit.MINUTE, 1), start + timedelta(minutes=2),
+            Decimal("100"), Decimal("110"), Decimal("80"), Decimal("105"), Decimal("1"),
+        ),
+    ]
+    strategy = ParityMomentumAlgorithm(timezone.utc, Decimal("10"), Decimal("5"), Decimal("15"))
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=3), True,
+        custom_algorithm=strategy, execution_policy=strategy,
+    )
+    first, second = result["order_history"][:2]
+    assert first["limit_price"] == "90" and first["status"] == "filled"
+    assert second["status"] == "cancelled" and second["reason"] == "position_opened"
+    assert len(result["trades"]) == 1
+    assert result["trades"][0]["entry_price"] == "90"
+    assert result["trades"][0]["exit_price"] == "85"
+    assert result["trades"][0]["reason"] == "stop_loss"
+
+
+def test_parity_market_fill_cancels_pending_and_protection_uses_actual_open():
+    start = datetime(2026, 12, 2, 10, 58, tzinfo=timezone.utc)
+    bars = [
+        bar(start, "100", "101"),
+        bar(start + timedelta(minutes=1), "100", "101"),
+        bar(start + timedelta(minutes=2), "105", "105"),
+    ]
+    strategy = ParityMomentumAlgorithm(timezone.utc, Decimal("10"), Decimal("5"), Decimal("15"))
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=3), True,
+        custom_algorithm=strategy, execution_policy=strategy,
+    )
+    limit_order, market_order = result["order_history"][:2]
+    assert limit_order["limit_price"] == "90" and limit_order["status"] == "cancelled"
+    assert market_order["status"] == "filled" and market_order["price"] == "105"
+    assert result["open_position"]["stop_loss"] == Decimal("100")
+    assert result["open_position"]["take_profit"] == Decimal("120")
+
+
+def test_parity_m15_signal_uses_next_m1_open_and_gap_fill_for_protection():
+    start = datetime(2026, 12, 1, 12, 45, tzinfo=timezone.utc)
+    bars = [bar(start + timedelta(minutes=i), "100", "99") for i in range(15)]
+    bars.extend(
+        [
+            bar(start + timedelta(minutes=15), "100", "100"),
+            bar(start + timedelta(minutes=16), "115", "114"),
+        ]
+    )
+    strategy = ParityMomentumAlgorithm(
+        timezone(timedelta(hours=-3)), Decimal("10"), Decimal("5"), Decimal("15")
+    )
+    account, pair, rules, policy = setup()
+    result = run_momentum(
+        bars, account, pair, Decimal("1"), rules, policy, start + timedelta(minutes=17), True,
+        working_timeframe_minutes=15, custom_algorithm=strategy, execution_policy=strategy,
+    )
+    order = result["order_history"][0]
+    assert order["created_at"] == "2026-12-01T13:00:00+00:00"
+    assert order["limit_price"] == "110" and order["price"] == "115"
+    assert order["filled_at"] == "2026-12-01T13:01:00+00:00"
+    assert result["open_position"]["stop_loss"] == Decimal("120")
+    assert result["open_position"]["take_profit"] == Decimal("100")
 
 
 def test_position_history_records_one_open_when_next_bar_follows_gap():
