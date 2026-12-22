@@ -87,6 +87,54 @@ def test_query_filters_time_score_and_date(study, bars):
         study["select_observations"](dataset, 999, 0, 0.1, time(16, 30))
 
 
+@pytest.fixture
+def grid(study):
+    path = Path(__file__).resolve().parents[1] / "examples" / "win_channel_eod_study.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == "grid-functions")
+    if isinstance(source, list):
+        source = "".join(source)
+    exec(compile(source, str(path), "exec"), study)
+    return study["summarize_grid"]
+
+
+def test_parallel_grid_matches_single_queries(study, grid, bars):
+    lookbacks = [1, 2, 20]
+    scores = [1.95, 2.0, 2.05, 100.0]
+    dataset = study["compile_study"](bars, lookbacks, time(16, 30), time(17, 0), time(17, 30))
+    result = grid(
+        bars, lookbacks, scores, 0.05, time(16, 30), time(16, 30), time(17, 0),
+        time(17, 30), workers=2,
+    )
+    assert len(result) == len(lookbacks) * len(scores)
+    for _, row in result.iterrows():
+        if row["lookback"] not in dataset["lookback"].values:
+            assert row["occurrences"] == 0
+            assert pd.isna(row["low_expectation"])
+            continue
+        matches = study["select_observations"](
+            dataset, row["lookback"], row["score"], 0.05, time(16, 30)
+        )
+        assert row["occurrences"] == len(matches)
+        for column, metric in [
+            ("low_change", "low_expectation"), ("high_change", "high_expectation"),
+            ("low_change", "low_std"), ("high_change", "high_std"),
+        ]:
+            expected = matches[column].mean() if metric.endswith("expectation") else matches[column].std()
+            if pd.isna(expected):
+                assert pd.isna(row[metric])
+            else:
+                assert row[metric] == pytest.approx(expected)
+
+
+def test_grid_applies_both_date_filters_and_validates_workers(grid, bars):
+    args = (bars, [2], [2.0], 0.0, time(16, 30), time(16, 30), time(17, 0), time(17, 30))
+    result = grid(*args, start_date="2026-12-01", query_end_date="2026-12-17", workers=1)
+    assert result.loc[0, "occurrences"] == 0
+    with pytest.raises(ValueError, match="Workers"):
+        grid(*args, workers=0)
+
+
 @pytest.mark.parametrize("count", [1, 2])
 def test_query_plots_both_distributions_and_reports_raw_statistics(monkeypatch, count):
     import matplotlib
