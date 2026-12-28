@@ -96,6 +96,7 @@ backtest-py/
 │       └── helpers.py        # Helper functions
 ├── tests/                    # Test suite
 ├── examples/                 # Working examples
+│   ├── analysis/             # Forecasting and statistical analysis notebooks
 │   ├── basic_backtest.py     # Simple MA strategy example
 │   ├── custom_strategy.py    # Custom RSI strategy example
 │   └── new_models_demo.py    # Production features demo
@@ -105,6 +106,10 @@ backtest-py/
 │   └── order_execution.md    # Order lifecycle documentation
 └── scripts/                  # Utility scripts
 ```
+
+The [unconditional distribution forecast](examples/analysis/distribution_forecast.ipynb)
+notebook estimates next-candle high, low, and close distributions from local M1
+history and evaluates them with walk-forward forecasts.
 
 ## Multi-Algorithm Simulation Engine
 
