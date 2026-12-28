@@ -33,18 +33,23 @@ def minute_bars():
     )
 
 
-def test_partial_path_and_nth_close_exclude_elapsed_minutes(methods, minute_bars):
-    minute_bars.loc[6, "high"] = 1000  # Before the historical partial decision.
+def test_distribution_is_frozen_and_rebased_within_working_candle(methods, minute_bars):
+    minute_bars.loc[6, "high"] = 1000
     minutes, working = methods["prepare_minutes"](minute_bars, 3)
     reference, sample = methods["forecast"](
         minutes, working, "2026-01-01 00:19:00+00:00", 3, 6, 2
     )
-    assert reference == 117
+    boundary_reference, boundary_sample = methods["forecast"](
+        minutes, working, "2026-01-01 00:18:00+00:00", 3, 6, 2
+    )
+    assert reference == 118
+    assert boundary_reference == 117
+    pd.testing.assert_frame_equal(sample, boundary_sample)
     first = sample.iloc[1]
-    assert first["decision"] == pd.Timestamp("2026-01-01 00:07:00+00:00")
+    assert first["decision"] == pd.Timestamp("2026-01-01 00:06:00+00:00")
     assert first["end"] == pd.Timestamp("2026-01-01 00:12:00+00:00")
-    assert first["high"] == pytest.approx(113 / 105 - 1)
-    assert first["low"] == pytest.approx(105 / 105 - 1)
+    assert first["high"] == pytest.approx(1000 / 105 - 1)
+    assert first["low"] == pytest.approx(104 / 105 - 1)
     assert first["close"] == pytest.approx(111 / 105 - 1)
     assert (sample["end"] <= pd.Timestamp("2026-01-01 00:18:00+00:00")).all()
     assert len(sample) == 4
@@ -55,13 +60,54 @@ def test_forecast_does_not_read_current_or_future_bars(methods, minute_bars):
     decision = pd.Timestamp("2026-01-01 00:19:00+00:00")
     first = methods["forecast"](minutes, working, decision, 3, 6, 2)
     minute_bars.loc[
-        minute_bars["DateTime_UTC"] >= pd.Timestamp("2026-01-01 00:18:00+00:00"),
+        minute_bars["DateTime_UTC"] >= decision,
         ["open", "high", "low", "close"],
     ] = 5000
     changed_minutes, changed_working = methods["prepare_minutes"](minute_bars, 3)
     second = methods["forecast"](changed_minutes, changed_working, decision, 3, 6, 2)
     assert first[0] == second[0]
     pd.testing.assert_frame_equal(first[1], second[1])
+
+
+def test_current_close_changes_price_but_not_fitted_returns(methods, minute_bars):
+    minutes, working = methods["prepare_minutes"](minute_bars, 3)
+    decision = pd.Timestamp("2026-01-01 00:19:00+00:00")
+    reference, sample = methods["forecast"](minutes, working, decision, 3, 6, 2)
+    minute_bars.loc[18, ["open", "high", "low", "close"]] = 5000
+    changed_minutes, changed_working = methods["prepare_minutes"](minute_bars, 3)
+    changed_reference, changed_sample = methods["forecast"](
+        changed_minutes, changed_working, decision, 3, 6, 2
+    )
+    assert reference == 118
+    assert changed_reference == 5000
+    pd.testing.assert_frame_equal(sample, changed_sample)
+    assert reference * (1 + sample["close"].mean()) != changed_reference * (1 + sample["close"].mean())
+
+
+def test_distribution_updates_at_next_working_candle(methods, minute_bars):
+    minutes, working = methods["prepare_minutes"](minute_bars, 3)
+    _, previous = methods["forecast"](minutes, working, "2026-01-01 00:20+00:00", 3, 6, 2)
+    reference, next_sample = methods["forecast"](
+        minutes, working, "2026-01-01 00:21+00:00", 3, 6, 2
+    )
+    assert reference == 120
+    assert previous["end"].max() == pd.Timestamp("2026-01-01 00:18+00:00")
+    assert next_sample["end"].max() == pd.Timestamp("2026-01-01 00:21+00:00")
+
+
+def test_missing_latest_m1_does_not_use_stale_reference(methods, minute_bars):
+    minutes, working = methods["prepare_minutes"](minute_bars.drop(index=19), 3)
+    with pytest.raises(ValueError, match="latest completed M1 reference"):
+        methods["forecast"](minutes, working, "2026-01-01 00:20+00:00", 3, 6, 2)
+
+
+def test_realized_extremes_use_only_remaining_path(methods, minute_bars):
+    minute_bars.loc[18, "high"] = 1000
+    minutes, _ = methods["prepare_minutes"](minute_bars, 3)
+    actual = methods["realized"](minutes, "2026-01-01 00:19+00:00", 3, 2, 118)
+    assert actual["high"] == pytest.approx(125 / 118 - 1)
+    assert actual["low"] == pytest.approx(117 / 118 - 1)
+    assert actual["close"] == pytest.approx(123 / 118 - 1)
 
 
 def test_missing_minute_excludes_incomplete_windows_and_realization(methods, minute_bars):
@@ -106,7 +152,7 @@ def test_validation_rejects_bad_data_and_configuration(methods, minute_bars):
 
 
 def test_one_candle_horizon_does_not_force_extremes_to_include_reference(methods, minute_bars):
-    minute_bars.loc[4:5, ["open", "high", "low", "close"]] = [80, 81, 79, 80]
+    minute_bars.loc[3:5, ["open", "high", "low", "close"]] = [80, 81, 79, 80]
     minutes, working = methods["prepare_minutes"](minute_bars, 3)
     _, sample = methods["forecast"](
         minutes, working, "2026-01-01 00:19:00+00:00", 3, 6, 1
@@ -142,10 +188,13 @@ def test_all_notebook_cells_execute_with_m1_data(monkeypatch, minute_bars):
             if cell["id"] == "config":
                 namespace.update(
                     TIMEFRAME_MINUTES=3, HISTORY_CANDLES=6, HORIZON_CANDLES=2,
-                    OFFSET_MINUTES=1, BACKTEST_DECISIONS=3, display=lambda value: None,
+                    OFFSET_MINUTES=1, AS_OF="2026-01-01 00:31+00:00",
+                    BACKTEST_DECISIONS=3, display=lambda value: None,
                 )
         assert len(namespace["evaluation"]) == 3
         assert len(namespace["fig"].axes) == 3
+        assert len(namespace["partial_prices"]) == 2
+        assert namespace["partial_prices"]["reference"].iloc[-1] == namespace["reference"]
         assert downloads == [(namespace["DATA_URL"], namespace["data_path"])]
         assert not namespace["data_path"].exists()
         for ax in namespace["fig"].axes:
