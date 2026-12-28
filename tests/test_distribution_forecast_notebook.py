@@ -29,6 +29,7 @@ def minute_bars():
             "high": close + 2,
             "low": close - 2,
             "close": close,
+            "volume": np.arange(1, 37),
         }
     )
 
@@ -163,6 +164,84 @@ def test_one_candle_horizon_does_not_force_extremes_to_include_reference(methods
     assert first["close"] == pytest.approx(80 / 102 - 1)
 
 
+@pytest.fixture
+def explorer(methods):
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == "explorer-functions")
+    exec(compile("".join(source), str(NOTEBOOK), "exec"), methods)
+    return methods
+
+
+def test_explorer_uses_clicked_close_and_keeps_future_out_of_fit(explorer, minute_bars):
+    minutes, working = explorer["prepare_minutes"](minute_bars, 3)
+    bars = explorer["explorer_bars"](minute_bars, minutes, working, 3)
+    result = explorer["explorer_payload"](bars, minutes, working, 3, 0, 9, 10, 2)
+    assert bars.iloc[0]["open"] == 100
+    assert bars.iloc[0]["volume"] == 6
+    assert result["decision"] == "2026-01-01T00:30:00+00:00"
+    assert result["reference"] == 129
+    assert result["scores"]["high"]["actual"] == pytest.approx(137)
+    assert result["scores"]["low"]["actual"] == pytest.approx(128)
+    assert result["samples"] == 8
+    for histogram in result["histograms"].values():
+        assert sum(histogram["probability"]) == pytest.approx(1)
+
+    changed = minute_bars.copy()
+    changed.loc[30:, ["open", "high", "low", "close"]] = 5000
+    changed_minutes, changed_working = explorer["prepare_minutes"](changed, 3)
+    changed_bars = explorer["explorer_bars"](changed, changed_minutes, changed_working, 3)
+    updated = explorer["explorer_payload"](changed_bars, changed_minutes, changed_working, 3, 0, 9, 10, 2)
+    assert result["histograms"] == updated["histograms"]
+    assert updated["scores"]["high"]["inside"] is False
+    assert updated["scores"]["high"]["color"] == "rgb(220,35,40)"
+
+
+def test_explorer_reports_unavailable_outcomes_and_invalid_windows(explorer, minute_bars):
+    minutes, working = explorer["prepare_minutes"](minute_bars, 3)
+    bars = explorer["explorer_bars"](minute_bars, minutes, working, 3)
+    missing = explorer["explorer_payload"](bars, minutes, working, 3, 0, 11, 10, 2)
+    assert "incomplete" in missing["message"]
+    assert "scores" not in missing
+    invalid = explorer["explorer_payload"](bars, minutes, working, 3, 0, 9, 10, 10)
+    assert "M must exceed N" in invalid["message"]
+    with pytest.raises(ValueError, match="visible history"):
+        explorer["explorer_payload"](bars, minutes, working, 3, 0, 12, 10, 2)
+
+
+def test_explorer_score_handles_constant_distribution(explorer):
+    score = explorer["explorer_score"]
+    values = pd.Series([5.0, 5.0])
+    assert score(values, 5)["color"] == "rgb(0,160,40)"
+    assert score(values, 6)["color"] == "rgb(220,35,40)"
+    assert score(values, 6)["inside"] is False
+
+
+def test_colab_callback_returns_json_mime(monkeypatch, explorer, minute_bars):
+    import sys
+    import types
+
+    import IPython.display
+
+    callbacks = {}
+    colab = types.ModuleType("google.colab")
+    colab.output = types.SimpleNamespace(register_callback=callbacks.__setitem__)
+    google = types.ModuleType("google")
+    google.colab = colab
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.colab", colab)
+    monkeypatch.setattr(IPython.display, "display", lambda value: None)
+    minutes, working = explorer["prepare_minutes"](minute_bars, 3)
+    explorer.update(raw=minute_bars, minutes=minutes, working=working, TIMEFRAME_MINUTES=3,
+                    HISTOGRAM_BINS=25)
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == "interactive-explorer")
+    exec(compile("".join(source), str(NOTEBOOK), "exec"), explorer)
+    result = callbacks["forecast.explorer"](0, 9, 10, 2)
+    assert result._repr_json_()[0] == result.data
+    json.dumps(result.data, allow_nan=False)
+    assert result.data["scores"]["high"]["actual"] == pytest.approx(137)
+
+
 def test_all_notebook_cells_execute_with_m1_data(monkeypatch, minute_bars):
     import matplotlib
     import urllib.request
@@ -182,7 +261,7 @@ def test_all_notebook_cells_execute_with_m1_data(monkeypatch, minute_bars):
     namespace = {}
     try:
         for cell in notebook["cells"]:
-            if cell["cell_type"] != "code":
+            if cell["cell_type"] != "code" or cell["id"] == "interactive-explorer":
                 continue
             exec(compile("".join(cell["source"]), str(NOTEBOOK), "exec"), namespace)
             if cell["id"] == "config":
