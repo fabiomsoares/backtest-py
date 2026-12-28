@@ -208,6 +208,26 @@ def test_explorer_reports_unavailable_outcomes_and_invalid_windows(explorer, min
         explorer["explorer_payload"](bars, minutes, working, 3, 0, 12, 10, 2)
 
 
+def test_explorer_window_preserves_timestamps_and_selection_across_gap(explorer):
+    timestamps = pd.date_range("2026-01-01", periods=600, freq="min", tz="UTC").to_series(
+        index=range(600)
+    )
+    timestamps.loc[300:] += pd.Timedelta(days=2)
+    raw = pd.DataFrame(
+        {"DateTime_UTC": timestamps, "open": 100, "high": 101, "low": 99,
+         "close": 100, "volume": 1}
+    )
+    minutes, working = explorer["prepare_minutes"](raw, 3)
+    bars = explorer["explorer_bars"](raw, minutes, working, 3)
+    result = explorer["explorer_payload"](bars, minutes, working, 3, 70, 101, 10, 2)
+    assert len(result["x"]) == 60
+    assert pd.Timestamp(result["x"][30]) - pd.Timestamp(result["x"][29]) == pd.Timedelta(
+        days=2, minutes=3
+    )
+    assert result["selected"] == 31
+    assert pd.Timestamp(result["decision"]) == bars.index[101] + pd.Timedelta(minutes=3)
+
+
 def test_explorer_score_handles_constant_distribution(explorer):
     score = explorer["explorer_score"]
     values = pd.Series([5.0, 5.0])
