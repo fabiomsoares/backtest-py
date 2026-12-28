@@ -1,0 +1,150 @@
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+
+NOTEBOOK = Path(__file__).resolve().parents[1] / "examples/analysis/conditional_distribution_forecast.ipynb"
+
+
+@pytest.fixture
+def methods():
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    namespace = {"np": np, "pd": pd}
+    for cell_id in ("forecast-functions", "playground-functions"):
+        source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == cell_id)
+        exec(compile("".join(source), str(NOTEBOOK), "exec"), namespace)
+    return namespace
+
+
+@pytest.fixture
+def bars():
+    i = np.arange(40, dtype=float)
+    close = 100 + i / 3 + np.sin(i)
+    open_ = close + np.cos(i) / 3
+    return pd.DataFrame(
+        {
+            "open": open_,
+            "high": np.maximum(open_, close) + 1,
+            "low": np.minimum(open_, close) - 1,
+            "close": close,
+            "volume": i + 1,
+        },
+        index=pd.date_range("2026-01-01", periods=len(i), freq="15min", tz="UTC"),
+    )
+
+
+def test_exact_ranking_history_and_outcomes(methods, bars):
+    query, m, n, history = 30, 3, 2, 20
+    reference, matches, eligible = methods["conditional_forecast"](
+        bars, 15, query, m, n, history, 30, chunk_size=2
+    )
+    ohlc = bars[["open", "high", "low", "close"]].to_numpy()
+    query_vector = np.r_[(ohlc[query - m:query] / reference - 1).ravel(),
+                         ohlc[query, 0] / reference - 1]
+    expected = []
+    for j in range(query - history + m, query - n + 1):
+        anchor = ohlc[j - 1, 3]
+        vector = np.r_[(ohlc[j - m:j] / anchor - 1).ravel(), ohlc[j, 0] / anchor - 1]
+        expected.append((np.linalg.norm(vector - query_vector), j))
+    expected.sort()
+    assert eligible == len(expected) == 16
+    assert matches["index"].tolist() == [j for _, j in expected]
+    np.testing.assert_allclose(matches["distance"], [distance for distance, _ in expected])
+    assert (matches["outcome_end"] <= bars.index[query]).all()
+    for row in matches.itertuples():
+        future = bars.iloc[row.index:row.index + n]
+        anchor = bars["close"].iloc[row.index - 1]
+        assert row.high == pytest.approx(future["high"].max() / anchor - 1)
+        assert row.low == pytest.approx(future["low"].min() / anchor - 1)
+        assert row.close == pytest.approx(future["close"].iloc[-1] / anchor - 1)
+
+
+def test_future_ohlc_does_not_change_matches_but_query_open_is_a_feature(methods, bars):
+    search = methods["conditional_forecast"]
+    first = search(bars, 15, 30, 3, 2, 25, 50)
+    changed = bars.copy()
+    changed.iloc[30:, changed.columns.get_indexer(["high", "low", "close"])] = 5000
+    second = search(changed, 15, 30, 3, 2, 25, 50)
+    pd.testing.assert_frame_equal(first[1], second[1])
+    changed.iloc[30, changed.columns.get_loc("open")] *= 1.1
+    third = search(changed, 15, 30, 3, 2, 25, 50)
+    assert not np.allclose(first[1]["distance"], third[1]["distance"])
+
+
+def test_gaps_reject_contexts_and_outcomes(methods, bars):
+    bars = bars.drop(bars.index[15])
+    query, m, n = 30, 3, 3
+    _, matches, eligible = methods["conditional_forecast"](bars, 15, query, m, n, 30, 100)
+    expected = []
+    for j in range(m, query - n + 1):
+        times = bars.index[j - m:j + n]
+        if all(times[1:] - times[:-1] == pd.Timedelta(minutes=15)):
+            expected.append(j)
+    assert eligible == len(expected)
+    assert set(matches["index"]) == set(expected)
+    assert 13 not in expected  # outcome crosses the missing interval
+    assert 16 not in expected  # context crosses the missing interval
+    with pytest.raises(ValueError, match="Query context"):
+        methods["conditional_forecast"](bars, 15, 16, m, n, 16, 5)
+    assert methods["realized_outcome"](bars, 15, 13, 3) is None
+    assert methods["realized_outcome"](bars, 15, 39, 3) is None
+
+
+def test_embargo_and_empty_candidates_are_explicit(methods, bars):
+    _, matches, eligible = methods["conditional_forecast"](bars, 15, 30, 2, 2, 15, 100, embargo=3)
+    assert len(matches) == eligible < 100
+    assert (matches["index"] + 2 <= 30 - 3).all()
+    with pytest.raises(ValueError, match="No complete"):
+        methods["conditional_forecast"](bars, 15, 30, 2, 2, 15, 5, embargo=30)
+    with pytest.raises(ValueError, match="history >= M"):
+        methods["conditional_forecast"](bars, 15, 30, 5, 2, 6, 5)
+
+
+def test_extremes_exclude_reference_and_actual_needs_full_horizon(methods, bars):
+    bars.loc[bars.index[29], ["open", "high", "low", "close"]] = [100, 100, 100, 100]
+    bars.loc[bars.index[30], ["open", "high", "low", "close"]] = [80, 85, 79, 82]
+    bars.loc[bars.index[31], ["open", "high", "low", "close"]] = [82, 88, 81, 87]
+    actual = methods["realized_outcome"](bars, 15, 30, 2)
+    assert actual == pytest.approx({"high": -0.12, "low": -0.21, "close": -0.13})
+    assert methods["realized_outcome"](bars, 15, 39, 2) is None
+    _, matches, _ = methods["conditional_forecast"](bars, 15, 36, 1, 2, 20, 100)
+    sample = matches[matches["index"] == 30].iloc[0]
+    assert sample[["high", "low", "close"]].to_numpy(dtype=float) == pytest.approx(
+        [-0.12, -0.21, -0.13]
+    )
+
+
+def test_playground_payload_includes_ranked_patterns_and_unavailable_actual(methods, bars):
+    payload = methods["playground_payload"](bars, 15, 0, 29, 3, 2, 25, 4, 0)
+    assert len(payload["matches"]) == 4
+    assert len(payload["query_pattern"]["open"]) == 3
+    assert len(payload["matches"][0]["pattern"]["high"]) == 3
+    assert payload["actual"] is not None
+    expected_open = (bars["open"].iloc[30] / bars["close"].iloc[29] - 1) * 100
+    assert payload["query_pattern"]["next_open"] == pytest.approx(expected_open)
+    assert [item["distance"] for item in payload["matches"]] == sorted(
+        item["distance"] for item in payload["matches"]
+    )
+    last = methods["playground_payload"](bars, 15, 0, 38, 3, 2, 25, 4, 0)
+    assert last["actual"] is None
+    missing = methods["playground_payload"](bars, 15, 0, 39, 3, 2, 25, 4, 0)
+    assert "known next open" in missing["message"]
+
+
+def test_prepare_bars_checks_alignment_and_excludes_final_row(methods, bars):
+    raw = bars.rename_axis("DateTime_UTC").reset_index().rename(
+        columns={name: name.title() for name in bars.columns}
+    )
+    prepared = methods["prepare_bars"](raw, 15)
+    pd.testing.assert_frame_equal(prepared, bars.iloc[:-1], check_names=False, check_freq=False)
+    bad = raw.copy()
+    bad.loc[0, "DateTime_UTC"] += pd.Timedelta(minutes=5)
+    with pytest.raises(ValueError, match="align"):
+        methods["prepare_bars"](bad, 15)
+    bad = raw.copy()
+    bad.loc[0, "High"] = bad.loc[0, "Low"] - 1
+    with pytest.raises(ValueError, match="invalid OHLC"):
+        methods["prepare_bars"](bad, 15)
