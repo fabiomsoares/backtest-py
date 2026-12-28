@@ -119,12 +119,19 @@ def test_one_candle_horizon_does_not_force_extremes_to_include_reference(methods
 
 def test_all_notebook_cells_execute_with_m1_data(monkeypatch, minute_bars):
     import matplotlib
+    import urllib.request
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
-    monkeypatch.setattr(pd, "read_parquet", lambda path: minute_bars)
+    downloads = []
+
+    def download(url, path):
+        downloads.append((url, path))
+        minute_bars.to_parquet(path)
+
+    monkeypatch.setattr(urllib.request, "urlretrieve", download)
     monkeypatch.setattr(plt, "show", lambda: None)
     namespace = {}
     try:
@@ -139,6 +146,8 @@ def test_all_notebook_cells_execute_with_m1_data(monkeypatch, minute_bars):
                 )
         assert len(namespace["evaluation"]) == 3
         assert len(namespace["fig"].axes) == 3
+        assert downloads == [(namespace["DATA_URL"], namespace["data_path"])]
+        assert not namespace["data_path"].exists()
         for ax in namespace["fig"].axes:
             assert sum(patch.get_height() for patch in ax.patches) == pytest.approx(1)
     finally:

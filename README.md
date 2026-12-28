@@ -108,8 +108,8 @@ backtest-py/
 ```
 
 The [unconditional distribution forecast](examples/analysis/distribution_forecast.ipynb)
-notebook estimates next-candle high, low, and close distributions from local M1
-history and evaluates them with walk-forward forecasts.
+notebook downloads M1 history, estimates next-candle high, low, and close
+distributions, and evaluates them with walk-forward forecasts.
 
 ## Multi-Algorithm Simulation Engine
 
