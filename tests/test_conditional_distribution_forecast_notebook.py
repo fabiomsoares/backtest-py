@@ -85,6 +85,38 @@ def test_missing_intervals_do_not_exclude_candles(methods, bars):
     assert len(methods["pattern_payload"](bars, 15, 3, 3)["close"]) == 6
 
 
+def test_only_confirmed_data_holes_are_reported_as_such(methods):
+    def session(day, start="12:00", periods=12):
+        return pd.date_range(f"{day} {start}", periods=periods, freq="5min", tz="UTC")
+
+    reference = session("2026-03-02").append([
+        session("2026-03-03"), session("2026-03-05"), session("2026-03-11")])
+    present = reference.delete([6, 7, 8, 10, 15, 16])  # empty slot, auction, partial slot
+    bars = pd.DataFrame(index=present)
+    holes = methods["find_data_holes"](bars, 5, reference[::3])
+    assert holes[["first_after", "confirmed"]].values.tolist() == [
+        [reference[9], True],   # a whole M15 slot is absent
+        [reference[17], False], # intraday, but the M15 slot still has data
+        [reference[36], True],  # three weekdays absent; one absent day is a holiday
+    ]
+    assert methods["find_data_holes"](bars, 5)["confirmed"].tolist() == [False, False, True]
+
+
+def test_windows_crossing_confirmed_holes_are_skipped(methods, bars):
+    bars["hole_before"] = False
+    bars.loc[bars.index[15], "hole_before"] = True
+    query, m, n = 30, 3, 3
+    _, matches, _ = methods["conditional_forecast"](bars, 15, query, m, n, 30, 100)
+    # A candidate j uses rows j-m..j+n-1; the hole lies between rows 14 and 15.
+    assert set(matches["index"]) == set(range(m, query - n + 1)) - set(range(13, 18))
+    assert methods["realized_outcome"](bars, 13, 3) is None
+    assert methods["realized_outcome"](bars, 15, 3) is None
+    assert methods["realized_outcome"](bars, 12, 3) is not None
+    assert methods["realized_outcome"](bars, 16, 3) is not None
+    payload = methods["playground_payload"](bars, 15, 0, 15, 3, 3, 40, 5, 0)
+    assert "missing data inside the query context" in payload["message"]
+
+
 def test_embargo_and_empty_candidates_are_explicit(methods, bars):
     _, matches, eligible = methods["conditional_forecast"](bars, 15, 30, 2, 2, 15, 100, embargo=3)
     assert len(matches) == eligible < 100

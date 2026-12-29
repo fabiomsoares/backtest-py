@@ -113,7 +113,8 @@ distributions, and evaluates them with walk-forward forecasts.
 The [conditional distribution forecast](examples/analysis/conditional_distribution_forecast.ipynb)
 notebook loads completed M5 or M15 candles and explores nearest historical
 contexts and their subsequent outcomes in Google Colab, with a forecast
-histogram, a 95% high/low zone, and a check of its past coverage.
+histogram, a 95% high/low zone, and a check of its past coverage. It also lists
+likely missing data and skips windows that cross confirmed holes.
 
 ## Multi-Algorithm Simulation Engine
 
