@@ -120,8 +120,13 @@ def test_extremes_exclude_reference_and_actual_needs_full_horizon(methods, bars)
 def test_playground_payload_includes_ranked_patterns_and_unavailable_actual(methods, bars):
     payload = methods["playground_payload"](bars, 15, 0, 29, 3, 2, 25, 4, 0)
     assert len(payload["matches"]) == 4
-    assert len(payload["query_pattern"]["open"]) == 3
-    assert len(payload["matches"][0]["pattern"]["high"]) == 3
+    # Three context candles followed by the two candles from the decision on.
+    assert len(payload["query_pattern"]["open"]) == 5
+    match = payload["matches"][0]["pattern"]
+    assert len(match["high"]) == 5
+    assert max(match["high"][3:]) == pytest.approx(payload["matches"][0]["high"] * 100)
+    gapped = bars.drop(bars.index[31])
+    assert len(methods["pattern_payload"](gapped, 15, 30, 3, 3)["close"]) == 4
     assert payload["actual"] is not None
     expected_open = (bars["open"].iloc[30] / bars["close"].iloc[29] - 1) * 100
     assert payload["query_pattern"]["next_open"] == pytest.approx(expected_open)
