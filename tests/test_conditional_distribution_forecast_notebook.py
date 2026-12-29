@@ -74,23 +74,15 @@ def test_future_ohlc_does_not_change_matches_but_query_open_is_a_feature(methods
     assert not np.allclose(first[1]["distance"], third[1]["distance"])
 
 
-def test_gaps_reject_contexts_and_outcomes(methods, bars):
+def test_missing_intervals_do_not_exclude_candles(methods, bars):
     bars = bars.drop(bars.index[15])
     query, m, n = 30, 3, 3
     _, matches, eligible = methods["conditional_forecast"](bars, 15, query, m, n, 30, 100)
-    expected = []
-    for j in range(m, query - n + 1):
-        times = bars.index[j - m:j + n]
-        if all(times[1:] - times[:-1] == pd.Timedelta(minutes=15)):
-            expected.append(j)
-    assert eligible == len(expected)
-    assert set(matches["index"]) == set(expected)
-    assert 13 not in expected  # outcome crosses the missing interval
-    assert 16 not in expected  # context crosses the missing interval
-    with pytest.raises(ValueError, match="Query context"):
-        methods["conditional_forecast"](bars, 15, 16, m, n, 16, 5)
-    assert methods["realized_outcome"](bars, 15, 13, 3) is None
-    assert methods["realized_outcome"](bars, 15, 39, 3) is None
+    assert set(matches["index"]) == set(range(m, query - n + 1))
+    assert eligible == len(matches)
+    methods["conditional_forecast"](bars, 15, 16, m, n, 16, 5)
+    assert methods["realized_outcome"](bars, 13, 3) is not None
+    assert len(methods["pattern_payload"](bars, 15, 3, 3)["close"]) == 6
 
 
 def test_embargo_and_empty_candidates_are_explicit(methods, bars):
@@ -107,9 +99,9 @@ def test_extremes_exclude_reference_and_actual_needs_full_horizon(methods, bars)
     bars.loc[bars.index[29], ["open", "high", "low", "close"]] = [100, 100, 100, 100]
     bars.loc[bars.index[30], ["open", "high", "low", "close"]] = [80, 85, 79, 82]
     bars.loc[bars.index[31], ["open", "high", "low", "close"]] = [82, 88, 81, 87]
-    actual = methods["realized_outcome"](bars, 15, 30, 2)
+    actual = methods["realized_outcome"](bars, 30, 2)
     assert actual == pytest.approx({"high": -0.12, "low": -0.21, "close": -0.13})
-    assert methods["realized_outcome"](bars, 15, 39, 2) is None
+    assert methods["realized_outcome"](bars, 39, 2) is None
     _, matches, _ = methods["conditional_forecast"](bars, 15, 36, 1, 2, 20, 100)
     sample = matches[matches["index"] == 30].iloc[0]
     assert sample[["high", "low", "close"]].to_numpy(dtype=float) == pytest.approx(
@@ -125,8 +117,6 @@ def test_playground_payload_includes_ranked_patterns_and_unavailable_actual(meth
     match = payload["matches"][0]["pattern"]
     assert len(match["high"]) == 5
     assert max(match["high"][3:]) == pytest.approx(payload["matches"][0]["high"] * 100)
-    gapped = bars.drop(bars.index[31])
-    assert len(methods["pattern_payload"](gapped, 15, 30, 3, 3)["close"]) == 4
     assert payload["actual"] is not None
     expected_open = (bars["open"].iloc[30] / bars["close"].iloc[29] - 1) * 100
     assert payload["query_pattern"]["next_open"] == pytest.approx(expected_open)
@@ -155,7 +145,7 @@ def test_band_is_calibrated_jointly_and_scores_breaches(methods, bars):
     assert (np.diff(band["upper"]) >= 0).all() and (np.diff(band["lower"]) <= 0).all()
     top = bars["high"].iloc[36:39].max()
     breach = methods["band_breaches"](
-        bars, 15, 36, np.full(3, top - 2), np.full(3, bars["low"].iloc[36:39].min())
+        bars, 36, np.full(3, top - 2), np.full(3, bars["low"].iloc[36:39].min())
     )
     assert breach["high"] == pytest.approx(2)
     assert breach["low"] == 0
