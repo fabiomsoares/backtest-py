@@ -122,6 +122,12 @@ contexts and their subsequent outcomes in Google Colab, with a forecast
 histogram, a 95% high/low zone, and a check of its past coverage. It also lists
 likely missing data and skips windows that cross confirmed holes.
 
+The [oracle trade labels](examples/analysis/oracle_trade_labels.ipynb) notebook
+uses hindsight to find the best netting day trades at candle opens, net of
+spread and slippage and above a minimum profit per trade. It saves one row per
+decision (`buy`, `sell` or `none`) for exploratory analysis and draws the orders
+on a navigable chart. The labels use future prices: use them only as targets.
+
 ## Multi-Algorithm Simulation Engine
 
 `SimulationEngine` supports multiple broker accounts, trading pairs, and
