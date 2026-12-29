@@ -81,16 +81,14 @@ def test_late_session_waits_fifteen_minutes(methods):
     assert dataset["decision_time"].min() == pd.Timestamp("2026-01-05 13:15")
 
 
-def test_features_ignore_the_decision_candle_after_its_open(methods):
+def test_features_ignore_the_decision_candle(methods):
     bars = session([1000, 1010, 1020, 1000, 1100])
     first, _ = methods["build_dataset"](bars, 5, 5, 5, 50)
     changed = bars.copy()
-    changed.iloc[-1, changed.columns.get_indexer(["high", "low", "close", "volume"])] = [
-        9000, 1, 5000, 99]
+    changed.iloc[-1] = [1300, 9000, 1, 5000, 99]
     second, _ = methods["build_dataset"](changed, 5, 5, 5, 50)
     pd.testing.assert_frame_equal(first[methods["FEATURE_COLUMNS"]],
                                   second[methods["FEATURE_COLUMNS"]])
-    assert first["next_open_pct"].iloc[-1] == pytest.approx(10)
 
 
 def test_chart_payload_places_trades_on_session_candles(methods):
@@ -120,17 +118,18 @@ def test_search_uses_only_earlier_sessions(methods):
     bars = three_sessions()
     dataset, _ = methods["build_dataset"](bars, 5, 5, 5, 50)
     index = methods["build_index"](bars, dataset, 3)
-    matches, searched = methods["query_time"](index, "2026-01-06 09:20", k=50)
+    matches, searched = methods["query_time"](index, "2026-01-06 09:25", k=50)
     assert searched == len(matches) == 4
     assert (matches["date"] == pd.Timestamp("2026-01-05")).all()
     assert matches["distance"].iloc[0] == pytest.approx(0, abs=1e-3)
-    assert matches["decision_time"].iloc[0] == pd.Timestamp("2026-01-05 09:20")
+    assert matches["decision_time"].iloc[0] == pd.Timestamp("2026-01-05 09:25")
     with pytest.raises(ValueError, match="earlier session"):
-        methods["query_time"](index, "2026-01-05 09:20")
+        methods["query_time"](index, "2026-01-05 09:25")
 
-    new_matches, _ = methods["query_candles"](index, bars.loc[:"2026-01-06 09:15"],
-                                              next_open=1200, k=1)
-    assert new_matches["decision_time"].iloc[0] == pd.Timestamp("2026-01-05 09:20")
+    # A new context needs only completed candles: nothing about the next open.
+    new_matches, _ = methods["query_candles"](index, bars.loc[:"2026-01-06 09:20"], k=1)
+    assert new_matches["distance"].iloc[0] == pytest.approx(0, abs=1e-3)
+    assert methods["lean"](matches) == "TIE: 1 buy vs 1 sell, 2 flat"
 
 
 def test_signals_separate_flips_and_read_by_position(methods):
