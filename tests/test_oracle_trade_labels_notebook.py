@@ -166,7 +166,7 @@ def test_backtest_fills_at_opens_with_costs_flips_and_hard_close(methods, allow_
                  times[2]: answer(-1, -1, 0), times[3]: answer(-1, -1, distance=2.0)}
     result = methods["run_backtest"](
         dataset, neighbors, dataset["date"].iloc[0], k=3, max_distance=1.0, min_lead=2,
-        allow_flips=allow_flips, spread=10, slippage=5, exchange_fee=0.5)
+        allow_flips=allow_flips, spread=10, slippage=5, fee=0.5)
     trades = [(t["side"], float(t["entry_price"]), float(t["exit_price"]), float(t["net_pnl"]))
               for t in result.trades]
 
@@ -176,7 +176,9 @@ def test_backtest_fills_at_opens_with_costs_flips_and_hard_close(methods, allow_
     assert trades == ([long_trade, short_trade] if allow_flips else [long_trade])
     metrics, daily = methods["backtest_report"](result)
     assert metrics["net profit (R$)"] == pytest.approx(sum(t[3] for t in trades))
-    assert metrics["gross profit before costs (R$)"] - metrics["costs (R$)"] == pytest.approx(
+    assert metrics["fees (R$)"] == pytest.approx(0.5 * len(trades))  # nothing on opening
+    assert metrics["gross profit before costs (R$)"] - (
+        metrics["spread and slippage (R$)"] + metrics["fees (R$)"]) == pytest.approx(
         metrics["net profit (R$)"])
     assert daily["trades"].sum() == len(trades)
 
