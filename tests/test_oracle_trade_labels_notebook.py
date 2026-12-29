@@ -13,7 +13,8 @@ NOTEBOOK = Path(__file__).resolve().parents[1] / "examples/analysis/oracle_trade
 def methods():
     notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     namespace = {"np": np, "pd": pd, "json": json}
-    for cell_id in ("oracle-functions", "chart-functions", "search-functions"):
+    for cell_id in ("oracle-functions", "chart-functions", "search-functions",
+                    "backtest-functions"):
         source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == cell_id)
         exec(compile("".join(source), str(NOTEBOOK), "exec"), namespace)
     return namespace
@@ -130,6 +131,54 @@ def test_search_uses_only_earlier_sessions(methods):
     new_matches, _ = methods["query_candles"](index, bars.loc[:"2026-01-06 09:20"], k=1)
     assert new_matches["distance"].iloc[0] == pytest.approx(0, abs=1e-3)
     assert methods["lean"](matches) == "TIE: 1 buy vs 1 sell, 2 flat"
+
+
+def test_batch_search_matches_single_queries_on_earlier_sessions(methods):
+    # Random walks, so no two contexts are equally near.
+    random = np.random.default_rng(3)
+    days = [session(1000 + 5 * random.integers(-30, 31, size=12).cumsum()) for _ in range(3)]
+    for offset, day in enumerate(days):
+        day.index = day.index + pd.Timedelta(days=offset)
+    bars = pd.concat(days)
+    dataset, _ = methods["build_dataset"](bars, 5, 5, 5, 50)
+    second = pd.Timestamp("2026-01-06")
+    index = methods["build_index"](bars, dataset, 3, scale_before=second)
+    found = methods["neighbor_search"](index, second, k_max=3)
+
+    assert min(found) >= second
+    for when, (votes, distances) in found.items():
+        matches, _ = methods["query_time"](index, when, k=3)
+        expected = matches["signal"].map({"buy": 1, "sell": -1, "flat": 0}).tolist()
+        assert votes.tolist() == expected
+        np.testing.assert_allclose(distances, matches["distance"], atol=1e-3)
+
+
+@pytest.mark.parametrize("allow_flips", [True, False])
+def test_backtest_fills_at_opens_with_costs_flips_and_hard_close(methods, allow_flips):
+    bars = session([1000, 1000, 1000, 1000, 1200, 1400, 1300, 1100])
+    dataset, _ = methods["build_dataset"](bars, 5, 10, 5, 50)
+    times = dataset["decision_time"].tolist()  # 09:15 to 09:35, the last is the hard close
+
+    def answer(*votes, distance=0.5):
+        return np.array(votes, dtype=np.int8), np.full(len(votes), distance)
+
+    neighbors = {times[0]: answer(1, 1, 0), times[1]: answer(1, -1, 0),
+                 times[2]: answer(-1, -1, 0), times[3]: answer(-1, -1, distance=2.0)}
+    result = methods["run_backtest"](
+        dataset, neighbors, dataset["date"].iloc[0], k=3, max_distance=1.0, min_lead=2,
+        allow_flips=allow_flips, spread=10, slippage=5, exchange_fee=0.5)
+    trades = [(t["side"], float(t["entry_price"]), float(t["exit_price"]), float(t["net_pnl"]))
+              for t in result.trades]
+
+    # 10 points (R$ 2) per order and R$ 0.50 per round trip, at a R$ 0.20 point value.
+    long_trade = (1, 1000, 1400, pytest.approx(400 * 0.2 - 4.5))
+    short_trade = (-1, 1400, 1100, pytest.approx(300 * 0.2 - 4.5))
+    assert trades == ([long_trade, short_trade] if allow_flips else [long_trade])
+    metrics, daily = methods["backtest_report"](result)
+    assert metrics["net profit (R$)"] == pytest.approx(sum(t[3] for t in trades))
+    assert metrics["gross profit before costs (R$)"] - metrics["costs (R$)"] == pytest.approx(
+        metrics["net profit (R$)"])
+    assert daily["trades"].sum() == len(trades)
 
 
 def test_signals_separate_flips_and_read_by_position(methods):
