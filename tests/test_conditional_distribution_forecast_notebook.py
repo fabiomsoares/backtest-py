@@ -134,6 +134,48 @@ def test_playground_payload_includes_ranked_patterns_and_unavailable_actual(meth
     assert "known next open" in missing["message"]
 
 
+def test_band_is_calibrated_jointly_and_scores_breaches(methods, bars):
+    reference, matches, _ = methods["conditional_forecast"](bars, 15, 36, 3, 3, 36, 30)
+    band = methods["confidence_band"](bars, matches, reference, 36, 3, coverage=0.8)
+    inside = 0
+    for j in matches["index"]:
+        future, anchor = bars.iloc[j:j + 3], bars["close"].iloc[j - 1]
+        highs = reference * future["high"].cummax().to_numpy() / anchor
+        lows = reference * future["low"].cummin().to_numpy() / anchor
+        inside += bool(
+            (highs <= band["upper"] + 1e-9).all() and (lows >= band["lower"] - 1e-9).all()
+        )
+    assert inside >= np.ceil(0.8 * (len(matches) + 1))
+    assert inside >= band["inside"]
+    assert (np.diff(band["upper"]) >= 0).all() and (np.diff(band["lower"]) <= 0).all()
+    top = bars["high"].iloc[36:39].max()
+    breach = methods["band_breaches"](
+        bars, 15, 36, np.full(3, top - 2), np.full(3, bars["low"].iloc[36:39].min())
+    )
+    assert breach["high"] == pytest.approx(2)
+    assert breach["low"] == 0
+    with pytest.raises(ValueError, match="increase K"):
+        methods["confidence_band"](bars, matches.head(18), reference, 36, 3)
+
+
+def test_coverage_check_counts_past_paths(methods, bars):
+    check = methods["band_coverage"](bars, 15, 2, 2, 30, 8, 0, coverage=0.8, samples=4)
+    assert check["evaluated"] == 4
+    assert check["inside"] <= min(check["high_inside"], check["low_inside"])
+
+
+def test_payload_reserves_forecast_slots_beyond_the_data(methods, bars):
+    payload = methods["playground_payload"](bars, 15, 0, 38, 3, 3, 30, 20, 0)
+    assert payload["x"][-2:] == ["next +1", "next +2"]
+    assert payload["close"][-2:] == [None, None]
+    assert payload["forecast_from"] == 39
+    assert payload["scores"] == {}
+    past = methods["playground_payload"](bars, 15, 0, 29, 3, 2, 25, 4, 0)
+    assert set(past["scores"]) == {"high", "low", "close"}
+    assert sum(past["histograms"]["high"]["probability"]) == pytest.approx(1)
+    assert past["cone"] is None and "increase K" in past["cone_message"]
+
+
 def test_prepare_bars_checks_alignment_and_excludes_final_row(methods, bars):
     raw = bars.rename_axis("DateTime_UTC").reset_index().rename(
         columns={name: name.title() for name in bars.columns}
