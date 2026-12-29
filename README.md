@@ -126,7 +126,10 @@ The [oracle trade labels](examples/analysis/oracle_trade_labels.ipynb) notebook
 uses hindsight to find the best netting day trades at candle opens, net of
 spread and slippage and above a minimum profit per trade. It saves one row per
 decision (`buy`, `sell` or `none`) for exploratory analysis and draws the orders
-on a navigable chart. The labels use future prices: use them only as targets.
+on a navigable chart. It then searches for the past contexts most similar to
+the last M completed candles (relative OHLC and log volume) and shows whether
+the oracle bought, sold, flipped or stayed flat there. The labels use future
+prices: use them only as targets.
 
 ## Multi-Algorithm Simulation Engine
 

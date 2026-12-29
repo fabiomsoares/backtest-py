@@ -13,7 +13,7 @@ NOTEBOOK = Path(__file__).resolve().parents[1] / "examples/analysis/oracle_trade
 def methods():
     notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     namespace = {"np": np, "pd": pd, "json": json}
-    for cell_id in ("oracle-functions", "chart-functions"):
+    for cell_id in ("oracle-functions", "chart-functions", "search-functions"):
         source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == cell_id)
         exec(compile("".join(source), str(NOTEBOOK), "exec"), namespace)
     return namespace
@@ -99,3 +99,56 @@ def test_chart_payload_places_trades_on_session_candles(methods):
     payload = methods["chart_payload"](bars, trades, "09:15", 15, "17:30")
     assert payload["days"][0]["trades"] == [[3, 4, 1, 185.0, 1007.5, 1192.5, "hard_close"]]
     assert "2026-01-05" in methods["chart_html"](payload)
+
+
+def three_sessions():
+    opens = [1000, 1000, 1000, 1000, 1200, 1400, 1300, 1100]
+    days = [session(opens) for _ in range(3)]
+    for offset, day in enumerate(days):
+        day.index = day.index + pd.Timedelta(days=offset)
+    return pd.concat(days)
+
+
+def test_context_is_relative_to_the_current_candle(methods):
+    window = np.array([[[99, 102, 98, 101, 9], [101, 103, 99, 100, 99]]], dtype=float)
+    prices, volume = methods["context_features"](window)
+    np.testing.assert_allclose(prices[0], [-1, 2, -2, 1, 1, 3, -1, 0])
+    np.testing.assert_allclose(volume[0], [np.log(10 / 100), 0])
+
+
+def test_search_uses_only_earlier_sessions(methods):
+    bars = three_sessions()
+    dataset, _ = methods["build_dataset"](bars, 5, 5, 5, 50)
+    index = methods["build_index"](bars, dataset, 3)
+    matches, searched = methods["query_time"](index, "2026-01-06 09:20", k=50)
+    assert searched == len(matches) == 4
+    assert (matches["date"] == pd.Timestamp("2026-01-05")).all()
+    assert matches["distance"].iloc[0] == pytest.approx(0, abs=1e-3)
+    assert matches["decision_time"].iloc[0] == pd.Timestamp("2026-01-05 09:20")
+    with pytest.raises(ValueError, match="earlier session"):
+        methods["query_time"](index, "2026-01-05 09:20")
+
+    new_matches, _ = methods["query_candles"](index, bars.loc[:"2026-01-06 09:15"],
+                                              next_open=1200, k=1)
+    assert new_matches["decision_time"].iloc[0] == pd.Timestamp("2026-01-05 09:20")
+
+
+def test_signals_separate_flips_and_read_by_position(methods):
+    bars = three_sessions()
+    dataset, _ = methods["build_dataset"](bars, 5, 5, 5, 50)
+    index = methods["build_index"](bars, dataset, 3)
+    rows = index["rows"].iloc[:4]
+    # flat entry, hold, flip to short, hold (the forced last exit is not searchable)
+    assert rows["event"].tolist() == ["open_long", "hold_long", "flip_to_short", "hold_short"]
+    assert rows["signal"].tolist() == ["buy", "flat", "sell", "flat"]
+    assert rows["kind"].tolist() == ["open", "wait", "flip", "wait"]
+
+    def orders(position):
+        return methods["my_orders"](index, rows, 4, position)["share_pct"].to_dict()
+
+    assert orders(0) == {"buy (open long)": 25, "sell (open short)": 25, "do nothing": 50}
+    assert orders(1) == {"sell 1 (close long)": 0, "sell 2 (flip to short)": 25,
+                         "do nothing": 75}
+    assert orders(-1) == {"buy 1 (close short)": 0, "buy 2 (flip to long)": 25,
+                          "do nothing": 75}
+
