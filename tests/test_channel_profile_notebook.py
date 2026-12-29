@@ -42,7 +42,7 @@ def test_level_histograms_count_context_price_levels(methods, bars):
     np.testing.assert_array_equal(counts["close"], [0, 1, 2, 0])
 
 
-def test_volume_profile_stacks_full_volume_over_each_range(methods, bars):
+def test_volume_profile_gives_each_candle_an_area_equal_to_its_volume(methods, bars):
     edges, contributions = methods["volume_profile"](bars.iloc[:3], 5)
     total = contributions.sum(axis=0)
 
@@ -50,12 +50,13 @@ def test_volume_profile_stacks_full_volume_over_each_range(methods, bars):
         return total[np.searchsorted(edges, price) - 1]
 
     assert (edges[0], edges[-1]) == (97.5, 132.5)
-    assert at(105) == 10
-    assert at(115) == 30
-    assert at(120) == 35  # includes the flat candle
-    assert at(128) == 20
+    np.testing.assert_allclose((contributions * np.diff(edges)).sum(axis=1), [10, 20, 5])
+    assert at(105) == pytest.approx(10 / 25)
+    assert at(115) == pytest.approx(10 / 25 + 20 / 25)
+    assert at(120) == pytest.approx(10 / 25 + 20 / 25 + 5 / 5)  # flat candle is one tick high
+    assert at(128) == pytest.approx(20 / 25)
     grouped = methods["age_groups"](contributions, 2)
-    np.testing.assert_array_equal(grouped.sum(axis=0), total)
+    np.testing.assert_allclose(grouped.sum(axis=0), total)
 
 
 @pytest.mark.parametrize("mode", ["levels", "volume"])
