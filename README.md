@@ -110,6 +110,12 @@ backtest-py/
 The [unconditional distribution forecast](examples/analysis/distribution_forecast.ipynb)
 notebook downloads M1 history, estimates next-candle high, low, and close
 distributions, and evaluates them with walk-forward forecasts.
+The [channel profile](examples/analysis/channel_profile.ipynb) notebook profiles
+the price levels of the last M completed WIN M5 candles beside the candlestick
+chart: histograms of highs/lows and opens/closes, and each candle's volume
+stacked over its low–high range. Its clickable explorers require Google Colab;
+the static charts run in any notebook.
+
 The [conditional distribution forecast](examples/analysis/conditional_distribution_forecast.ipynb)
 notebook loads completed M5 or M15 candles and explores nearest historical
 contexts and their subsequent outcomes in Google Colab, with a forecast
