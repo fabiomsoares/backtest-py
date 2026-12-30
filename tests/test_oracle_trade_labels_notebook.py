@@ -14,7 +14,7 @@ def methods():
     notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     namespace = {"np": np, "pd": pd, "json": json}
     for cell_id in ("oracle-functions", "chart-functions", "search-functions",
-                    "backtest-functions"):
+                    "backtest-functions", "nn-functions", "ga-functions"):
         source = next(cell["source"] for cell in notebook["cells"] if cell["id"] == cell_id)
         exec(compile("".join(source), str(NOTEBOOK), "exec"), namespace)
     return namespace
@@ -181,6 +181,83 @@ def test_backtest_fills_at_opens_with_costs_flips_and_hard_close(methods, allow_
         metrics["spread and slippage (R$)"] + metrics["fees (R$)"]) == pytest.approx(
         metrics["net profit (R$)"])
     assert daily["trades"].sum() == len(trades)
+
+
+@pytest.mark.parametrize("allow_flips", [True, False])
+def test_stops_and_targets_match_between_engine_and_fast_simulator(methods, allow_flips):
+    random = np.random.default_rng(11)
+    days = []
+    for offset in range(4):
+        day = session(100000 + 5 * random.integers(-40, 41, size=40).cumsum())
+        day["high"] = day["open"] + 5 * random.integers(0, 40, size=40)
+        day["low"] = day["open"] - 5 * random.integers(0, 40, size=40)
+        day.index = day.index + pd.Timedelta(days=offset)
+        days.append(day)
+    bars = pd.concat(days)
+    dataset, _ = methods["build_dataset"](bars, 5, 10, 10, 50)
+    signals = {when: int(random.integers(-1, 2)) for when in dataset["decision_time"]}
+    first = dataset["date"].iloc[0]
+
+    result = methods["run_signals"](
+        dataset, signals, first, allow_flips, spread=10, slippage=10, fee=0.5, bars=bars,
+        stop_loss=100, take_profit=200)
+    fast = methods["simulate"](
+        methods["simulation_data"](dataset, bars, first), signals, 100, 200, allow_flips)
+
+    assert {trade["reason"] for trade in result.trades} >= {"stop_loss", "take_profit"}
+    np.testing.assert_allclose([float(trade["net_pnl"]) for trade in result.trades], fast)
+
+
+def test_stop_is_assumed_before_target_in_the_same_candle(methods):
+    market = {"time": [1, 2], "open": [1000, 1000], "high": [2000, 1000],
+              "low": [900, 1000], "last": [False, True]}
+    for side, stop in ((1, 100), (-1, 1000)):
+        results = methods["simulate"](market, {1: side}, stop, 100, spread=0, slippage=0, fee=0)
+        np.testing.assert_allclose(results, [-20 if side == 1 else -200])
+
+
+def test_network_inputs_use_completed_candles_only(methods):
+    bars = three_sessions()
+    dataset, _ = methods["build_dataset"](bars, 5, 5, 5, 50)
+    rows, inputs = methods["network_inputs"](bars, dataset, 3)
+    changed = bars.copy()
+    changed.iloc[-2:] = [1300, 9000, 1, 5000, 99]  # the last two decision candles
+    _, other = methods["network_inputs"](changed, dataset, 3)
+
+    assert inputs.shape == (len(rows), 3, 6)
+    np.testing.assert_array_equal(inputs[-1], other[-1])
+    np.testing.assert_allclose(inputs[:, -1, 3:5], 0)  # current close and volume
+
+
+def test_cutoffs_use_earlier_sessions_only(methods):
+    dates = np.repeat([1, 2, 3], 4)
+    probabilities = np.tile(np.linspace(0.1, 0.4, 12)[:, None], 3)
+    period = dates >= 2
+    cutoffs = methods["adaptive_cutoffs"](
+        methods["cutoff_history"](dates, probabilities, period, window=1), share=0)
+
+    # The highest probability of the one session before each session.
+    np.testing.assert_allclose(cutoffs[0], np.repeat(probabilities[[3, 7], 1], 4))
+    changed = probabilities.copy()
+    changed[8:] = 0.99  # the last session does not move its own cutoff
+    np.testing.assert_allclose(cutoffs, methods["adaptive_cutoffs"](
+        methods["cutoff_history"](dates, changed, period, window=1), share=0))
+
+
+def test_fitness_requires_trades_in_every_block(methods):
+    fitness = methods["fitness_of"]
+    assert fitness([np.array([10.0, -4.0]), np.array([-3.0, 20.0])], 2) == 23 - 7
+    assert fitness([np.array([10.0, 10.0, 10.0]), np.array([])], 1) < -1e8
+
+
+def test_genetic_search_finds_the_best_genes(methods):
+    best, history = methods["genetic_search"](
+        lambda genes: -((genes["a"] - 30) ** 2) - (genes["b"] + 2) ** 2,
+        {"a": (0, 100), "b": (-5, 5)}, population=30, generations=30)
+
+    assert best["a"] == pytest.approx(30, abs=1)
+    assert best["b"] == pytest.approx(-2, abs=0.5)
+    assert [item["best"] for item in history] == sorted(item["best"] for item in history)
 
 
 def test_signals_separate_flips_and_read_by_position(methods):

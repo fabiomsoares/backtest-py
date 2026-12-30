@@ -128,10 +128,13 @@ spread and slippage and above a minimum profit per trade. It saves one row per
 decision (`buy`, `sell` or `none`) for exploratory analysis and draws the orders
 on a navigable chart. It then searches for the past contexts most similar to
 the last M completed candles (relative OHLC and log volume) and shows whether
-the oracle bought, sold, flipped or stayed flat there. A last section backtests
-that buy-versus-sell vote with `SimulationEngine` on the second half of the
-history and reports wealth, drawdown, Sharpe and recovery factor. The labels use
-future prices: use them only as targets.
+the oracle bought, sold, flipped or stayed flat there. It then backtests that
+buy-versus-sell vote with `SimulationEngine` on the second half of the history,
+with a stop loss and take profit, and reports wealth, drawdown, Sharpe and
+recovery factor. A last section trains neural networks (PyTorch) to predict the
+oracle's buys and sells and optimizes the exits with a genetic algorithm on a
+validation slice of the first half. The labels use future prices: use them only
+as targets.
 
 ## Multi-Algorithm Simulation Engine
 
