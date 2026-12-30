@@ -39,9 +39,11 @@ def test_colab_bootstrap_installs_without_a_checkout(cell_source, monkeypatch, t
     exec(cell_source("GIT_REF ="), namespace)
     assert namespace["IN_COLAB"]
     assert namespace["ROOT"] == tmp_path
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert calls[0][:4] == [sys.executable, "-m", "pip", "install"]
     assert calls[0][-1].endswith("backtest-py.git@development-refactor")
+    assert calls[1][-1] == calls[0][-1]
+    assert {"--force-reinstall", "--no-deps", "--no-cache-dir"}.issubset(calls[1])
 
 
 def test_local_bootstrap_uses_checkout_without_installing(cell_source, monkeypatch, tmp_path):
@@ -57,6 +59,19 @@ def test_local_bootstrap_uses_checkout_without_installing(cell_source, monkeypat
     assert not namespace["IN_COLAB"]
     assert namespace["ROOT"] == tmp_path
     assert sys.path[0] == str(tmp_path)
+
+
+def test_import_cell_rejects_an_already_loaded_old_coverage_api(cell_source, monkeypatch, tmp_path):
+    from backtest.validation import range_position
+
+    def old_coverage_days(m1, m15, start, end, tz):
+        return pd.DataFrame()
+
+    monkeypatch.setattr(range_position, "coverage_days", old_coverage_days)
+    namespace = {"ROOT": tmp_path, "IN_COLAB": True}
+    with pytest.raises(RuntimeError, match="Restart session"):
+        exec(cell_source("INPUT_DIR ="), namespace)
+    assert "INPUT_DIR" not in namespace
 
 
 def install_uploader(monkeypatch, upload):

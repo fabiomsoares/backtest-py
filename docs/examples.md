@@ -7,8 +7,14 @@ This document provides various examples of using the backtest-py framework.
 Open [win_range_position_parity.ipynb](../examples/win_range_position_parity.ipynb)
 in this checkout's Jupyter environment, or
 [open it in Colab](https://colab.research.google.com/github/fabiomsoares/backtest-py/blob/development-refactor/examples/win_range_position_parity.ipynb).
-Run cells in order. Colab installs `backtest-py[api]` from `GIT_REF`
-(`development-refactor` by default) and prompts for the original MT5 `.log` and
+Run cells in order. Colab installs dependencies, then force-reinstalls only
+`backtest-py[api]` from `GIT_REF` (`development-refactor` by default), without
+using the package cache or reinstalling dependencies. This refreshes code even
+when the project version is unchanged. The import cell verifies that
+`coverage_days` accepts `execution_start` before reading reference inputs.
+If it reports an older loaded engine, choose **Runtime > Restart session**
+and run all cells again: pip cannot replace already-imported Python objects.
+The notebook prompts for the original MT5 `.log` and
 `.set` files; uploaded filenames may differ from the originals. Push changes to
 that ref before using the link, and use a fresh runtime if you change refs.
 Colab needs no checkout or Drive mount; uploads and data caches are temporary.
