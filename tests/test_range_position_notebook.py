@@ -31,7 +31,7 @@ def test_colab_bootstrap_installs_without_a_checkout(cell_source, monkeypatch, t
     monkeypatch.setattr(
         importlib.util,
         "find_spec",
-        lambda name: object() if name in ("google", "google.colab") else find_spec(name),
+        lambda name: object() if name in ("google", "google.colab", "plotly") else find_spec(name),
     )
     calls = []
     monkeypatch.setattr(subprocess, "check_call", calls.append)
@@ -153,3 +153,92 @@ def test_smoke_window_rejects_reversed_dates(cell_source):
     namespace = {"pd": pd, "SMOKE_DAYS": None, "FIRST_DAY": "2026-12-29", "LAST_DAY": "2026-12-01"}
     with pytest.raises(ValueError, match="FIRST_DAY must not be after LAST_DAY"):
         exec(cell_source("if SMOKE_DAYS is not None"), namespace)
+
+
+@pytest.fixture
+def chart_functions(cell_source):
+    namespace = {"pd": pd}
+    exec(cell_source("def build_trade_analysis"), namespace)
+    return namespace
+
+
+def test_trade_features_use_signal_candle_and_preceding_channel(chart_functions):
+    build = chart_functions["build_trade_analysis"]
+    signals = pd.DataFrame(
+        {
+            "open": [100, 110, 110],
+            "high": [110, 120, 300],
+            "low": [90, 100, 80],
+            "close": [105, 115, 119.5],
+        },
+        index=pd.date_range("2026-12-01 12:00Z", periods=3, freq="15min"),
+    )
+    trades = [
+        {
+            "opened_at": "2026-12-01T12:45:00Z",
+            "timestamp": "2026-12-01T12:50:00Z",
+            "side": 1,
+            "net_pnl": "40",
+        }
+    ]
+    score = 2 * (119.5 - 90) / 30 - 1
+    diag = [
+        {
+            "timestamp": "2026-12-01T12:45:00Z",
+            "evaluated": "2026-12-01T12:30:00Z",
+            "score": str(score),
+            "side": 1,
+        }
+    ]
+    frame = build(trades, diag, signals, 2, "America/Sao_Paulo")
+    assert frame.channel_high.iloc[0] == 120
+    assert frame.channel_low.iloc[0] == 90
+    assert frame.channel_width.iloc[0] == 30
+    assert frame.candle_variation.iloc[0] == 9.5
+    assert frame.entry_minute.iloc[0] == 9 * 60 + 45
+    assert frame.net_pnl.iloc[0] == 40
+    assert frame.score.iloc[0] == pytest.approx(score)
+    assert frame.direction.iloc[0] == "Long"
+    diag[0]["score"] = "0.5"
+    with pytest.raises(ValueError, match="reconstructed signal score"):
+        build(trades, diag, signals, 2, "America/Sao_Paulo")
+
+
+def test_trade_features_reject_missing_entry_and_handle_no_trades(chart_functions):
+    build = chart_functions["build_trade_analysis"]
+    signals = pd.DataFrame(
+        {"open": [100, 110], "high": [110, 120], "low": [90, 100], "close": [105, 115]},
+        index=pd.date_range("2026-12-01 12:00Z", periods=2, freq="15min"),
+    )
+    assert build([], [], signals, 1, "UTC").empty
+    trades = [
+        {
+            "opened_at": "2026-12-01T12:30:00Z",
+            "timestamp": "2026-12-01T12:31:00Z",
+            "side": 1,
+            "net_pnl": "0",
+        }
+    ]
+    diag = [
+        {
+            "timestamp": "2026-12-01T12:15:00Z",
+            "evaluated": "2026-12-01T12:00:00Z",
+            "score": None,
+            "side": 0,
+        }
+    ]
+    with pytest.raises(ValueError, match="no valid entry diagnostic"):
+        build(trades, diag, signals, 1, "UTC")
+
+
+def test_trade_regions_report_counts_wins_and_net_pnl(chart_functions):
+    summarize = chart_functions["trade_region_summary"]
+    frame = pd.DataFrame(
+        {"score": [0.8, 0.9, -0.9], "channel_width": [100, 105, 200], "net_pnl": [40, -60, 40]}
+    )
+    result = summarize(frame, bins=2)
+    assert result.trades.sum() == 3
+    assert result.wins.sum() == 2
+    assert result.net_pnl.sum() == 20
+    assert result.loc[result.trades == 2, "mean_pnl"].iloc[0] == -10
+    assert summarize(frame.iloc[:0]).empty

@@ -20,6 +20,8 @@ that ref before using the link, and use a fresh runtime if you change refs.
 Colab needs no checkout or Drive mount; uploads and data caches are temporary.
 Local execution does not install packages and uses `~/Downloads` by default;
 set `LOG_PATH` and `SET_PATH` to override the reference attachments.
+For interactive charts locally, install the notebook extra with
+`pip install -e '.[api,notebook]'`; Colab installs Plotly if needed.
 The notebook downloads and caches the supplied M1/M15
 parquet files, shows settings differences, excludes incomplete sessions, and
 compares entries, outcomes, timestamps, and BRL P&L against the log.
@@ -61,6 +63,13 @@ It does not attest the full log: the provided M1 data lacks 2022 and early
 2023, M15 ends December 23, 2026, and exact intraminute timestamps are unavailable.
 Change inclusive `FIRST_DAY` / `LAST_DAY` bounds to select another period.
 Set `SMOKE_DAYS` to a positive integer only if you want to cap eligible sessions.
+The notebook plots marked-to-market equity and cash, and closed engine-trade
+net P&L against entry score, signed signal-candle close minus open, local entry
+minute, and preceding-channel width. A score/width heatmap shows mean P&L and
+trade counts; hover, zoom, and legend selection are interactive. Scores and
+channels use the fixed logged lookback, not an optimization. Results describe
+the selected in-sample, complete sessions, not evidence of future profitability;
+check sample sizes and validate promising regions out of sample.
 The notebook uses the log's 09:30 start and WIN$N execution rather than the
 preset's 09:00 start and WING27 execution. No fees or tax are applied because
 the log's final gain reconciles exactly to traded points × BRL 0.20.
