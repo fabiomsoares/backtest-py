@@ -183,12 +183,29 @@ def read_prices(path: Path, start=None, end=None, timestamps_only=False) -> pd.D
     return frame
 
 
-def coverage_days(m1: pd.DatetimeIndex, m15: pd.DatetimeIndex, start, end, tz: Any) -> pd.DataFrame:
-    """Require all 09:00–17:30 minutes and M15 opens for each tested day.
+def coverage_days(
+    m1: pd.DatetimeIndex,
+    m15: pd.DatetimeIndex,
+    start,
+    end,
+    tz: Any,
+    *,
+    execution_start: time = time(9),
+) -> pd.DataFrame:
+    """Require M1 coverage from execution start to 17:30 and M15 from 09:00.
 
     Missing rows are not interpolated. Overnight/weekend closures are not gaps.
+    Independent M15 data supplies signals before the first permitted M1 entry.
     The warmup range is checked separately by the notebook.
     """
+    if (
+        not isinstance(execution_start, time)
+        or execution_start.tzinfo is not None
+        or execution_start.second
+        or execution_start.microsecond
+        or not time(9) <= execution_start <= time(17, 30)
+    ):
+        raise ValueError("execution_start must be a minute-resolution time between 09:00 and 17:30")
     m1 = m1.tz_convert(tz)
     m15 = m15.tz_convert(tz)
     rows = []
@@ -202,7 +219,11 @@ def coverage_days(m1: pd.DatetimeIndex, m15: pd.DatetimeIndex, start, end, tz: A
             freq="min",
         )
         signals = minutes[::15]
-        missing_m1 = len(minutes.difference(m1))
+        execution_minutes = minutes[
+            minutes
+            >= midnight + pd.Timedelta(hours=execution_start.hour, minutes=execution_start.minute)
+        ]
+        missing_m1 = len(execution_minutes.difference(m1))
         missing_m15 = len(signals.difference(m15))
         rows.append(
             {

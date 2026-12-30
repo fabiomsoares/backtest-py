@@ -277,3 +277,38 @@ def test_coverage_rejects_an_internal_gap_not_overnight_closures():
         minutes.delete(50), minutes[::15], start, start + pd.Timedelta(days=1), timezone.utc
     )
     assert coverage.missing_m1.iloc[0] == 1 and not coverage.eligible.iloc[0]
+
+    with pytest.raises(ValueError, match="execution_start"):
+        coverage_days(
+            minutes,
+            minutes[::15],
+            start,
+            start + pd.Timedelta(days=1),
+            timezone.utc,
+            execution_start=time(18),
+        )
+
+
+def test_independent_signal_data_allows_missing_m1_before_entry_start_only():
+    start = pd.Timestamp("2026-12-01", tz="UTC")
+    minutes = pd.date_range(
+        start + pd.Timedelta(hours=9), start + pd.Timedelta(hours=17, minutes=30), freq="min"
+    )
+    coverage = coverage_days(
+        minutes[3:],
+        minutes[::15],
+        start,
+        start + pd.Timedelta(days=1),
+        timezone.utc,
+        execution_start=time(9, 30),
+    )
+    assert coverage.eligible.iloc[0]
+    coverage = coverage_days(
+        minutes.delete(31),
+        minutes[::15],
+        start,
+        start + pd.Timedelta(days=1),
+        timezone.utc,
+        execution_start=time(9, 30),
+    )
+    assert coverage.missing_m1.iloc[0] == 1 and not coverage.eligible.iloc[0]

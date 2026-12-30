@@ -1,11 +1,13 @@
 import importlib.util
 import json
+from datetime import timedelta
 from pathlib import Path
 import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import pandas as pd
 
 
 @pytest.fixture
@@ -102,3 +104,37 @@ def test_missing_or_ambiguous_upload_is_explicit(cell_source, monkeypatch, tmp_p
         exec(source, input_state(tmp_path))
     with pytest.raises(FileNotFoundError, match="Set LOG_PATH/SET_PATH"):
         exec(source, input_state(tmp_path, colab=False))
+
+
+@pytest.mark.parametrize(
+    "cap,expected", [(None, ["2026-12-01", "2026-12-23", "2026-12-29"]), (1, ["2026-12-01"])]
+)
+def test_smoke_window_is_inclusive_and_uses_all_eligible_days_unless_capped(
+    cell_source, cap, expected
+):
+    dates = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-23", "2026-12-29", "2026-12-30"]
+    namespace = {
+        "pd": pd,
+        "timedelta": timedelta,
+        "TZ": "UTC",
+        "SMOKE_DAYS": cap,
+        "FIRST_DAY": "2026-12-01",
+        "LAST_DAY": "2026-12-29",
+        "coverage": pd.DataFrame(
+            {
+                "day": [pd.Timestamp(day).date() for day in dates],
+                "eligible": [True, True, False, True, True, True],
+            }
+        ),
+        "signals": pd.DataFrame(index=pd.to_datetime(dates, utc=True)),
+    }
+    source = cell_source("if SMOKE_DAYS is not None").split("warmup = ", 1)[0]
+    exec(source, namespace)
+    assert namespace["chosen"] == [pd.Timestamp(day).date() for day in expected]
+    assert namespace["end"] == pd.Timestamp(expected[-1], tz="UTC") + pd.Timedelta(days=1)
+
+
+def test_smoke_window_rejects_reversed_dates(cell_source):
+    namespace = {"pd": pd, "SMOKE_DAYS": None, "FIRST_DAY": "2026-12-29", "LAST_DAY": "2026-12-01"}
+    with pytest.raises(ValueError, match="FIRST_DAY must not be after LAST_DAY"):
+        exec(cell_source("if SMOKE_DAYS is not None"), namespace)

@@ -43,12 +43,18 @@ close, not at invented tick timestamps. Spread is constant; original per-bar
 quotes, MT5 tick ordering, partial exchange fills, broker stop-correction
 retries, and live contract rollover are not reproduced.
 
-The default April 3–6, 2023 smoke sample matches three logged trades and BRL 20
-P&L. An extended 20-session check through May 3 matches all 22 entries and
-outcomes, with BRL 180 P&L. Neither check matches exact intraminute timestamps.
+The default smoke period is December 1–29, 2026, inclusive, using every complete
+overlapping session (`SMOKE_DAYS = None`). The provided M15 file ends on
+December 23, so later requested dates cannot be tested; the notebook reports
+the actual selected range separately from the requested dates.
+M1 completeness is required from the logged 09:30 entry start through 17:30;
+missing M1 bars before entries are allowed do not invalidate an otherwise
+complete session, since independent M15 data provides the signals. M15 signal
+coverage and preceding lookback history are still required.
 It does not attest the full log: the provided M1 data lacks 2022 and early
 2023, M15 ends December 23, 2026, and exact intraminute timestamps are unavailable.
-Change `FIRST_DAY` and `SMOKE_DAYS` to extend the comparison over eligible days.
+Change inclusive `FIRST_DAY` / `LAST_DAY` bounds to select another period.
+Set `SMOKE_DAYS` to a positive integer only if you want to cap eligible sessions.
 The notebook uses the log's 09:30 start and WIN$N execution rather than the
 preset's 09:00 start and WING27 execution. No fees or tax are applied because
 the log's final gain reconciles exactly to traded points × BRL 0.20.
