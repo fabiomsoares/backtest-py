@@ -210,6 +210,16 @@ class Algorithm:
         """Return actions based only on information in ``state``."""
         return ()
 
+    def on_market_open(self, state: AlgorithmState) -> Iterable[TradingAction]:
+        """Handle base-bar opens in the causal runner (for schedules, not OHLC signals)."""
+        return ()
+
+    def on_order_filled(self, record: Mapping[str, Any]) -> None:
+        """Observe a confirmed order fill in the causal runner."""
+
+    def on_trade_closed(self, record: Mapping[str, Any]) -> None:
+        """Observe realized P&L in the causal runner, before the next decision."""
+
     def on_end(self) -> None:
         """Finalize algorithm state after a run."""
 

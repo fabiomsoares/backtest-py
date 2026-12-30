@@ -2,6 +2,49 @@
 
 This document provides various examples of using the backtest-py framework.
 
+## RangePositionEA parity study
+
+Open [win_range_position_parity.ipynb](../examples/win_range_position_parity.ipynb)
+in this checkout's Jupyter environment. Set `LOG_PATH` and `SET_PATH` to the
+original MT5 attachments. The notebook downloads and caches the supplied M1/M15
+parquet files, shows settings differences, excludes incomplete sessions, and
+compares entries, outcomes, timestamps, and BRL P&L against the log.
+
+`RangePositionAlgorithm` and `RangePositionSettings` implement the EA's
+unclamped normalized range score using the N candles preceding the evaluated
+completed candle. They support trend/countertrend, threshold crossing, entry
+schedules (including overnight), daily confirmed-entry/win/loss limits,
+netting/hedging exposure caps, outward tick-rounded protections, and hard close
+at the first available M1 open at or after the configured time.
+
+Use `run_momentum(..., custom_algorithm=strategy, execution_policy=strategy,
+signal_bars=m15_bars)` with M1 execution bars. Independent signal history is
+published only when a new M15 candle starts; the forming candle is excluded.
+The first execution open initializes the signal cursor without a decision,
+as in EA startup. Supply preceding M15 history for warmup. The causal runner's
+`on_market_open`, `on_order_filled`, and `on_trade_closed` hooks enable schedules
+and daily limits without consulting future bars. These hooks are not dispatched
+by the separate legacy `BacktestEngine` or `SimulationEngine`.
+
+`LinearExecutionRules.spread` defaults to zero and models bid OHLC with ask =
+bid + spread. For WIN exchange data, use `protection_basis="last"` to trigger
+SL/TP on unadjusted Last OHLC; the default `"quote"` preserves existing behavior.
+This follows [MT5's exchange protection rules](https://www.metatrader5.com/en/mobile-trading/iphone/help/trade/general_concept/order_types).
+M1 intrabar exits remain conservatively stop-first and are recorded at the M1
+close, not at invented tick timestamps. Spread is constant; original per-bar
+quotes, MT5 tick ordering, partial exchange fills, broker stop-correction
+retries, and live contract rollover are not reproduced.
+
+The default April 3–6, 2023 smoke sample matches three logged trades and BRL 20
+P&L. An extended 20-session check through May 3 matches all 22 entries and
+outcomes, with BRL 180 P&L. Neither check matches exact intraminute timestamps.
+It does not attest the full log: the provided M1 data lacks 2022 and early
+2023, M15 ends December 23, 2026, and exact intraminute timestamps are unavailable.
+Change `FIRST_DAY` and `SMOKE_DAYS` to extend the comparison over eligible days.
+The notebook uses the log's 09:30 start and WIN$N execution rather than the
+preset's 09:00 start and WING27 execution. No fees or tax are applied because
+the log's final gain reconciles exactly to traded points × BRL 0.20.
+
 ## Basic Examples
 
 ### 1. Simple Moving Average Strategy

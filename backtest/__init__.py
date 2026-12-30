@@ -80,6 +80,7 @@ from backtest.repositories.simulation_results import SimulationResultStore
 from backtest.strategies.one_bar_momentum import OneBarMomentumAlgorithm
 from backtest.strategies.simulation_sma import SimpleMovingAverageAlgorithm
 from backtest.strategies.two_candle_limit import TwoCandleLimitAlgorithm
+from backtest.strategies.range_position import RangePositionAlgorithm, RangePositionSettings
 
 # Repository layer
 from backtest.repositories.context import BacktestContext
@@ -129,6 +130,8 @@ __all__ = [
     "SimpleMovingAverageAlgorithm",
     "OneBarMomentumAlgorithm",
     "TwoCandleLimitAlgorithm",
+    "RangePositionAlgorithm",
+    "RangePositionSettings",
     # Repository & Configuration
     "BacktestContext",
     "setup_example_configuration",

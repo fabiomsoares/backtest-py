@@ -1,6 +1,7 @@
 """Causal single-market execution for the workspace runner."""
 
 from dataclasses import asdict, dataclass, replace
+from bisect import bisect_right
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
@@ -34,16 +35,20 @@ class LinearExecutionRules:
     margin_per_contract: Decimal
     round_trip_fee_per_contract: Decimal
     allows_limit_orders: bool = True
+    spread: Decimal = Decimal("0")
+    protection_basis: str = "quote"
 
     def __post_init__(self) -> None:
         for value in (self.tick_size, self.tick_value):
             if not value.is_finite() or value <= 0:
                 raise ValueError("tick size and value must be positive and finite")
-        for value in (self.margin_per_contract, self.round_trip_fee_per_contract):
+        for value in (self.margin_per_contract, self.round_trip_fee_per_contract, self.spread):
             if not value.is_finite() or value < 0:
                 raise ValueError("margin and fee must be nonnegative and finite")
         if not isinstance(self.allows_limit_orders, bool):
             raise ValueError("allows_limit_orders must be a boolean")
+        if self.protection_basis not in ("quote", "last"):
+            raise ValueError("protection_basis must be quote or last")
 
 
 class ExecutionPolicy(Protocol):
@@ -91,11 +96,18 @@ def run_momentum(
     *,
     custom_algorithm: Optional[Algorithm] = None,
     execution_policy: Optional[ExecutionPolicy] = None,
+    signal_bars: Optional[Sequence[BarData]] = None,
 ) -> Dict[str, Any]:
     """Run completed-bar decisions at subsequent opens, retaining final exposure.
 
     An execution policy can prepare open actions and cancel other resting orders
     after a successful entry. Intrabar fills are recorded at the base-bar close.
+    Optional independent signal bars are published at the first base open in a
+    new signal candle, excluding that forming candle. The first open initializes
+    the signal cursor, matching an EA attached before the next candle. Signal
+    history may precede the execution sample. Prices are bid OHLC; spread is
+    added to buy entries and short exits. ``protection_basis='last'`` uses
+    unadjusted OHLC to trigger exchange protections, rather than the exit quote.
     """
     if not bars:
         raise ValueError("the selected period contains no bars")
@@ -146,8 +158,19 @@ def run_momentum(
     aggregators = {
         key: TimeframeAggregator(minutes) for key, minutes in requested_timeframes.items()
     }
+    signal_starts = []
+    if signal_bars is not None:
+        if not signal_bars:
+            raise ValueError("signal_bars cannot be empty")
+        for signal_bar in signal_bars:
+            if signal_bar.symbol != pair.pair_code:
+                raise ValueError("signal bar symbol does not match the trading pair")
+        # Reuse the clock's timezone, timeframe and chronological validation.
+        next(market_clock({(account.broker.id, pair.pair_code): signal_bars}))
+        signal_starts = [bar.timestamp.astimezone(timezone.utc) for bar in signal_bars]
+    signal_cursor: Optional[int] = None
     binding_id = "one-bar-momentum"
-    parameters = {"binding_id": binding_id, "volume": volume}
+    parameters = {"binding_id": binding_id, "volume": volume, "position_mode": position_mode}
     cash = account.initial_balance
     last_price: Optional[Decimal] = None
     open_positions: List[_Position] = []
@@ -190,7 +213,7 @@ def run_momentum(
     def values() -> Tuple[Decimal, Decimal, Decimal]:
         margin = sum((p.volume * rules.margin_per_contract for p in open_positions), Decimal("0"))
         unrealized = (
-            sum((pnl(p, last_price) for p in open_positions), Decimal("0"))
+            sum((pnl(p, exit_quote(p, last_price)) for p in open_positions), Decimal("0"))
             if last_price is not None
             else Decimal("0")
         )
@@ -321,14 +344,21 @@ def run_momentum(
         mark(position, timestamp, price, status, realized_pnl=str(net), reason=reason)
         if position.volume == 0:
             open_positions.remove(position)
+        algorithm.on_trade_closed(dict(trades[-1]))
+
+    def exit_quote(position: _Position, price: Decimal) -> Decimal:
+        return price + (rules.spread if position.side < 0 else Decimal("0"))
 
     def at_price(position: _Position, price: Decimal, timestamp: datetime) -> bool:
         stop, take = position.stop_loss, position.take_profit
         is_long = position.side > 0
+        trigger = (
+            price - rules.spread if rules.protection_basis == "last" and not is_long else price
+        )
         reason = None
-        if stop is not None and (price <= stop if is_long else price >= stop):
+        if stop is not None and (trigger <= stop if is_long else trigger >= stop):
             reason = "stop_loss"
-        elif take is not None and (price >= take if is_long else price <= take):
+        elif take is not None and (trigger >= take if is_long else trigger <= take):
             reason = "take_profit"
         if reason is None:
             return False
@@ -340,10 +370,14 @@ def run_momentum(
     ) -> None:
         is_long = position.side > 0
         stop, take = position.stop_loss, position.take_profit
-        if stop is not None and (bar.low <= stop if is_long else bar.high >= stop):
+        low, high, closing = (
+            exit_quote(position, price) if rules.protection_basis == "quote" else price
+            for price in (bar.low, bar.high, bar.close)
+        )
+        if stop is not None and (low <= stop if is_long else high >= stop):
             close_position(position, position.volume, stop, timestamp, "stop_loss")
         elif take is not None:
-            favorable = bar.close if intrabar_fill else (bar.high if is_long else bar.low)
+            favorable = closing if intrabar_fill else (high if is_long else low)
             if favorable >= take if is_long else favorable <= take:
                 close_position(position, position.volume, take, timestamp, "take_profit")
 
@@ -436,6 +470,9 @@ def run_momentum(
         record["checked_at"], record["price"] = timestamp.isoformat(), str(price)
         position: Optional[_Position] = None
         if action.action_type == ActionType.OPEN:
+            if action.side > 0:
+                price += rules.spread
+                record["price"] = str(price)
             if execution_policy is not None:
                 action = execution_policy.prepare_order(action, price)
             if action.limit_price is not None:
@@ -500,16 +537,17 @@ def run_momentum(
                 record["status"] = "cancelled_position_already_closed"
                 return
             position = find_position(action.position_id)
+            price = exit_quote(position, price)
             quantity = action.volume or position.volume
             if quantity > position.volume:
                 raise ValueError("close rejected: requested volume exceeds open position volume")
             record.update(
                 size=str(quantity),
                 direction=-position.side,
-                reason="algorithm",
+                reason=action.metadata.get("reason", "algorithm"),
                 order_type="MARKET",
             )
-            close_position(position, quantity, price, timestamp, "algorithm")
+            close_position(position, quantity, price, timestamp, record["reason"])
             position = None
         elif action.action_type == ActionType.MODIFY:
             position = find_position(action.position_id)
@@ -563,8 +601,15 @@ def run_momentum(
         else:
             raise ValueError("unsupported trading action")
         record["status"], record["filled_at"] = "filled", timestamp.isoformat()
+        record["price"] = str(price)
+        algorithm.on_order_filled(dict(record))
         if position is not None:
-            at_price(position, price, timestamp)
+            bid = price - (
+                rules.spread
+                if action.action_type == ActionType.OPEN and action.side > 0
+                else Decimal("0")
+            )
+            at_price(position, exit_quote(position, bid), timestamp)
 
     def fill_limit(
         order: _RestingOrder, price: Decimal, timestamp: datetime, bar: Optional[BarData] = None
@@ -579,9 +624,15 @@ def run_momentum(
         if order.record["status"] == "rejected_insufficient_margin":
             return
         order.record.update(status="filled", filled_at=timestamp.isoformat(), price=str(price))
+        algorithm.on_order_filled(dict(order.record))
         if execution_policy is not None and execution_policy.cancel_pending_on_fill:
             cancel_resting(timestamp)
-        if position is not None and not at_price(position, price, timestamp) and bar is not None:
+        bid = price - (rules.spread if action.side > 0 else Decimal("0"))
+        if (
+            position is not None
+            and not at_price(position, exit_quote(position, bid), timestamp)
+            and bar is not None
+        ):
             bar_exit(position, bar, timestamp, intrabar_fill=True)
 
     algorithm.on_start(AlgorithmStartState(account.broker.id, pair, account, balance(), parameters))
@@ -597,6 +648,60 @@ def run_momentum(
         local_day += timedelta(days=1)
 
     key = (account.broker.id, pair.pair_code)
+
+    def open_state(
+        timestamp: datetime, price: Decimal, history: Sequence[BarData]
+    ) -> AlgorithmState:
+        current = BarData(
+            pair.pair_code, bars[0].timeframe, timestamp, price, price, price, price, Decimal("0")
+        )
+        return AlgorithmState(
+            timestamp,
+            account.broker.id,
+            pair,
+            account,
+            current,
+            tuple(history),
+            {},
+            balance(),
+            tuple(
+                PositionSnapshot(
+                    p.id,
+                    account.id,
+                    account.broker.id,
+                    pair.pair_code,
+                    binding_id,
+                    p.volume * p.side,
+                    p.entry_price,
+                    exit_quote(p, price),
+                    pnl(p, exit_quote(p, price)),
+                    p.stop_loss,
+                    p.take_profit,
+                )
+                for p in open_positions
+            ),
+            parameters,
+        )
+
+    def immediate(action: TradingAction, timestamp: datetime, price: Decimal) -> None:
+        record = {
+            "order_id": str(uuid4()),
+            "action": action.action_type.value,
+            "created_at": timestamp.isoformat(),
+            "status": "pending",
+            "position_id": (
+                str(uuid4())
+                if action.action_type == ActionType.OPEN
+                else (str(action.position_id) if action.position_id else None)
+            ),
+            "size": str(action.volume),
+            "direction": action.side,
+        }
+        orders.append(record)
+        if action.action_type == ActionType.OPEN:
+            mark_pending(record, timestamp, "PENDING")
+        execute(action, record, price, timestamp)
+
     for moment in market_clock({key: bars}, timers):
         if moment.timestamp > end:
             break
@@ -609,7 +714,7 @@ def run_momentum(
                     continue
                 order.bars_waited += 1
                 touched = (
-                    event.bar.low <= order.action.limit_price
+                    event.bar.low + rules.spread <= order.action.limit_price
                     if order.action.side > 0
                     else event.bar.high >= order.action.limit_price
                 )
@@ -631,7 +736,7 @@ def run_momentum(
                 name: aggregator.add(event.bar) for name, aggregator in aggregators.items()
             }
             current = completed["{}m".format(working_minutes)]
-            if current is None:
+            if current is None or signal_bars is not None:
                 continue
             snapshots = tuple(
                 PositionSnapshot(
@@ -719,14 +824,30 @@ def run_momentum(
                 queued.append((action, record))
         if moment.closes and last_price is not None:
             for position in open_positions:
-                mark(position, moment.timestamp, last_price, "OPEN")
+                mark(position, moment.timestamp, exit_quote(position, last_price), "OPEN")
         for _ in moment.scheduled:
             apply_settlements(ledger.advance(moment.timestamp))
         if moment.timestamp < end:
             for event in moment.opens:
                 last_price = event.price
                 for position in list(open_positions):
-                    at_price(position, event.price, moment.timestamp)
+                    at_price(position, exit_quote(position, event.price), moment.timestamp)
+                history = (
+                    signal_bars[: bisect_right(signal_starts, moment.timestamp) - 1]
+                    if signal_bars is not None and bisect_right(signal_starts, moment.timestamp) > 0
+                    else ()
+                )
+                state = open_state(moment.timestamp, event.price, history)
+                for action in algorithm.on_market_open(state):
+                    immediate(action, moment.timestamp, event.price)
+                if signal_bars is not None:
+                    cursor = bisect_right(signal_starts, moment.timestamp) - 1
+                    if signal_cursor is not None and cursor > signal_cursor and history:
+                        state = open_state(moment.timestamp, event.price, history)
+                        state = replace(state, current_bar=history[-1])
+                        for action in algorithm.on_bar(state):
+                            immediate(action, moment.timestamp, event.price)
+                    signal_cursor = cursor
                 actions, queued = queued, []
                 for action, record in actions:
                     execute(action, record, event.price, moment.timestamp)
@@ -735,12 +856,16 @@ def run_momentum(
                         continue
                     assert order.action.limit_price is not None
                     touched = (
-                        event.price <= order.action.limit_price
+                        event.price + rules.spread <= order.action.limit_price
                         if order.action.side > 0
                         else event.price >= order.action.limit_price
                     )
                     if touched:
-                        fill_limit(order, event.price, moment.timestamp)
+                        fill_limit(
+                            order,
+                            event.price + (rules.spread if order.action.side > 0 else Decimal("0")),
+                            moment.timestamp,
+                        )
         record_balance(moment.timestamp)
     algorithm.on_end()
 
