@@ -5,8 +5,16 @@ This document provides various examples of using the backtest-py framework.
 ## RangePositionEA parity study
 
 Open [win_range_position_parity.ipynb](../examples/win_range_position_parity.ipynb)
-in this checkout's Jupyter environment. Set `LOG_PATH` and `SET_PATH` to the
-original MT5 attachments. The notebook downloads and caches the supplied M1/M15
+in this checkout's Jupyter environment, or
+[open it in Colab](https://colab.research.google.com/github/fabiomsoares/backtest-py/blob/development-refactor/examples/win_range_position_parity.ipynb).
+Run cells in order. Colab installs `backtest-py[api]` from `GIT_REF`
+(`development-refactor` by default) and prompts for the original MT5 `.log` and
+`.set` files; uploaded filenames may differ from the originals. Push changes to
+that ref before using the link, and use a fresh runtime if you change refs.
+Colab needs no checkout or Drive mount; uploads and data caches are temporary.
+Local execution does not install packages and uses `~/Downloads` by default;
+set `LOG_PATH` and `SET_PATH` to override the reference attachments.
+The notebook downloads and caches the supplied M1/M15
 parquet files, shows settings differences, excludes incomplete sessions, and
 compares entries, outcomes, timestamps, and BRL P&L against the log.
 
