@@ -242,3 +242,134 @@ def test_trade_regions_report_counts_wins_and_net_pnl(chart_functions):
     assert result.net_pnl.sum() == 20
     assert result.loc[result.trades == 2, "mean_pnl"].iloc[0] == -10
     assert summarize(frame.iloc[:0]).empty
+
+
+@pytest.fixture
+def comparison_viewer(cell_source):
+    namespace = {"pd": pd}
+    exec(cell_source("def comparison_chart_payload"), namespace)
+    return namespace
+
+
+def test_comparison_viewer_preserves_both_sources_and_unmatched_fills(comparison_viewer):
+    chart = comparison_viewer["comparison_chart_payload"]
+    start = pd.Timestamp("2026-12-16 12:00Z")
+    timestamps = pd.date_range(start, periods=4, freq="15min")
+    bars = pd.DataFrame(
+        {
+            "open": [100, 105, 110, 115],
+            "high": [110, 115, 120, 125],
+            "low": [90, 95, 100, 105],
+            "close": [105, 110, 115, 120],
+            "volume": [20, 21, 22, 23],
+        },
+        index=timestamps,
+    )
+    reference = pd.DataFrame(
+        [
+            {
+                "opened_at": timestamps[0],
+                "timestamp": timestamps[1] + pd.Timedelta(seconds=40),
+                "side": 1,
+                "volume": 1,
+                "entry_price": 105,
+                "exit_price": 110,
+                "points": 5,
+                "reason": "take_profit",
+            },
+            {
+                "opened_at": timestamps[2],
+                "timestamp": timestamps[3],
+                "side": -1,
+                "volume": 1,
+                "entry_price": 110,
+                "exit_price": 115,
+                "points": -5,
+                "reason": "stop_loss",
+            },
+        ]
+    )
+    engine = [
+        {
+            "opened_at": timestamps[0].isoformat(),
+            "timestamp": timestamps[1].isoformat(),
+            "side": 1,
+            "volume": "1",
+            "entry_price": "105",
+            "exit_price": "110",
+            "net_pnl": "1",
+            "reason": "take_profit",
+        },
+        {
+            "opened_at": timestamps[1].isoformat(),
+            "timestamp": timestamps[2].isoformat(),
+            "side": 1,
+            "volume": "1",
+            "entry_price": "110",
+            "exit_price": "105",
+            "net_pnl": "-1",
+            "reason": "stop_loss",
+        },
+    ]
+    comparison = pd.DataFrame(
+        [
+            {
+                "opened_at": timestamps[0],
+                "_merge": "both",
+                "entry_match": True,
+                "outcome_match": True,
+            },
+            {
+                "opened_at": timestamps[1],
+                "_merge": "right_only",
+                "entry_match": False,
+                "outcome_match": False,
+            },
+            {
+                "opened_at": timestamps[2],
+                "_merge": "left_only",
+                "entry_match": False,
+                "outcome_match": False,
+            },
+        ]
+    )
+    payload = chart(bars, [start.date()], reference, engine, comparison, "America/Sao_Paulo", 0.2)
+    day = payload["days"][0]
+    assert day["times"] == ["09:00", "09:15", "09:30", "09:45"]
+    assert day["volume"] == [20, 21, 22, 23]
+    assert len(day["trades"]) == 4
+    by_status = {(t["source"], t["status"]): t for t in day["trades"]}
+    assert by_status["MT5", "matched outcome"]["exit_time"] == "2026-12-16 09:15:40 -0300"
+    assert by_status["MT5", "matched outcome"]["pnl"] == 1
+    assert by_status["Engine", "Engine only"]["entry"] == 1
+    assert by_status["MT5", "MT5 only"]["entry"] == 2
+    assert by_status["MT5", "MT5 only"]["exit_price"] == 115
+    page = comparison_viewer["comparison_chart_html"](payload)
+    assert 'id="prev"' in page and 'id="next"' in page
+    assert "09:15:40" in page and "Engine only" in page and "MT5 only" in page
+
+
+def test_comparison_viewer_handles_no_trades_and_rejects_missing_m15(comparison_viewer):
+    chart = comparison_viewer["comparison_chart_payload"]
+    start = pd.Timestamp("2026-12-16 12:00Z")
+    bars = pd.DataFrame(
+        {"open": [100], "high": [110], "low": [90], "close": [105], "volume": [1]},
+        index=pd.DatetimeIndex([start]),
+    )
+    payload = chart(bars, [start.date()], pd.DataFrame(), [], pd.DataFrame(), "UTC", 0.2)
+    assert payload["days"][0]["trades"] == []
+    trade = {
+        "opened_at": start,
+        "timestamp": start + pd.Timedelta(minutes=15),
+        "side": 1,
+        "volume": 1,
+        "entry_price": 100,
+        "exit_price": 105,
+        "points": 5,
+        "reason": "tp",
+    }
+    comp = pd.DataFrame(
+        [{"opened_at": start, "_merge": "left_only", "entry_match": False, "outcome_match": False}]
+    )
+    with pytest.raises(ValueError, match="M15 candle missing"):
+        chart(bars, [start.date()], pd.DataFrame([trade]), [], comp, "UTC", 0.2)

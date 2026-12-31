@@ -70,6 +70,11 @@ trade counts; hover, zoom, and legend selection are interactive. Scores and
 channels use the fixed logged lookback, not an optimization. Results describe
 the selected in-sample, complete sessions, not evidence of future profitability;
 check sample sizes and validate promising regions out of sample.
+The M15 trade-comparison viewer browses eligible sessions with a date picker,
+previous/next buttons, and a session slider. It overlays engine and MT5 entry
+and exit prices, including unmatched trades, with volume. Hover shows reported
+timestamps and match status; symbols are slightly offset within their M15 bars
+for visibility. Timestamps are not reconstructed from the OHLC bars.
 The notebook uses the log's 09:30 start and WIN$N execution rather than the
 preset's 09:00 start and WING27 execution. No fees or tax are applied because
 the log's final gain reconciles exactly to traded points × BRL 0.20.
