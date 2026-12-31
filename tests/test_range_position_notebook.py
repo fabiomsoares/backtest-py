@@ -46,6 +46,19 @@ def test_colab_bootstrap_installs_without_a_checkout(cell_source, monkeypatch, t
     assert {"--force-reinstall", "--no-deps", "--no-cache-dir"}.issubset(calls[1])
 
 
+def test_closing_prints_are_removed_from_signal_history(cell_source):
+    source = cell_source("def drop_closing_prints")
+    namespace = {}
+    exec(source[source.index("def drop_closing_prints") : source.index("\n# Each extra")], namespace)
+    # 21:30 UTC is 18:30 in Sao Paulo; only the flat bar at that time is a closing print.
+    index = pd.DatetimeIndex(
+        ["2026-12-14 21:15", "2026-12-14 21:30", "2026-12-15 21:30", "2026-12-16 12:00"], tz="UTC"
+    )
+    bars = pd.DataFrame({"high": [5, 5, 6, 5], "low": [5, 5, 4, 5]}, index=index)
+    kept = namespace["drop_closing_prints"](bars, "America/Sao_Paulo")
+    assert list(kept.index) == [index[0], index[2], index[3]]
+
+
 def test_local_bootstrap_uses_checkout_without_installing(cell_source, monkeypatch, tmp_path):
     (tmp_path / "backtest").mkdir()
     examples = tmp_path / "examples"

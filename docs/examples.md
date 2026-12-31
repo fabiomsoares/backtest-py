@@ -26,6 +26,10 @@ The notebook downloads and caches the supplied M1/M15
 parquet files, shows settings differences, excludes incomplete sessions, and
 compares entries, outcomes, timestamps, and BRL P&L against the log.
 
+The notebook removes the flat 18:30 bars from the M15 signal history. The MT5
+tester history behind the reference log does not have them, and keeping them
+shortens the period covered by the 130-bar lookback, changing some signals.
+
 `RangePositionAlgorithm` and `RangePositionSettings` implement the EA's
 unclamped normalized range score using the N candles preceding the evaluated
 completed candle. They support trend/countertrend, threshold crossing, entry
