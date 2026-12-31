@@ -379,6 +379,34 @@ def test_comparison_viewer_preserves_both_sources_and_unmatched_fills(comparison
     assert "09:15:40" in page and "Engine only" in page and "MT5 only" in page
 
 
+@pytest.mark.parametrize(
+    "exit_price, reason, candle",
+    [(118, "take_profit", 0), (125, "take_profit", 1), (118, "signal", 1)],
+)
+def test_viewer_draws_engine_exit_on_the_candle_that_filled_it(
+    comparison_viewer, exit_price, reason, candle
+):
+    # A 12:15 stamp is either the close of the 12:00 candle or a fill at the 12:15 open.
+    timestamps = pd.date_range("2026-12-16 12:00Z", periods=2, freq="15min")
+    bars = pd.DataFrame(
+        {"open": [100, 125], "high": [120, 130], "low": [90, 122], "close": [115, 128],
+         "volume": [1, 1]},
+        index=timestamps,
+    )
+    engine = [
+        {"opened_at": timestamps[0], "timestamp": timestamps[1], "side": 1, "volume": "1",
+         "entry_price": "100", "exit_price": str(exit_price), "net_pnl": "1", "reason": reason}
+    ]
+    comp = pd.DataFrame(
+        [{"opened_at": timestamps[0], "_merge": "right_only",
+          "entry_match": False, "outcome_match": False}]
+    )
+    payload = comparison_viewer["comparison_chart_payload"](
+        bars, [timestamps[0].date()], pd.DataFrame(), engine, comp, "UTC", 0.2
+    )
+    assert payload["days"][0]["trades"][0]["exit"] == candle
+
+
 def test_comparison_viewer_handles_no_trades_and_rejects_missing_m15(comparison_viewer):
     chart = comparison_viewer["comparison_chart_payload"]
     start = pd.Timestamp("2026-12-16 12:00Z")
