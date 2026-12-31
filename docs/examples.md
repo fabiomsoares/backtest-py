@@ -30,6 +30,11 @@ The notebook removes the flat 18:30 bars from the M15 signal history. The MT5
 tester history behind the reference log does not have them, and keeping them
 shortens the period covered by the 130-bar lookback, changing some signals.
 
+The last notebook section runs the same parameters over the whole M15 history,
+using M15 bars for execution too and assuming the stop fills first when one bar
+reaches both levels. It reports the results, browses the trades, and groups them
+by signal score, signal candle close minus open, entry time, and channel width.
+
 `RangePositionAlgorithm` and `RangePositionSettings` implement the EA's
 unclamped normalized range score using the N candles preceding the evaluated
 completed candle. They support trend/countertrend, threshold crossing, entry

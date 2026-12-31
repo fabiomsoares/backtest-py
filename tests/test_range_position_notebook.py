@@ -59,6 +59,23 @@ def test_closing_prints_are_removed_from_signal_history(cell_source):
     assert list(kept.index) == [index[0], index[2], index[3]]
 
 
+def test_both_touched_flags_only_stops_whose_exit_bar_reached_the_target(cell_source):
+    source = cell_source("def m15_trade_table")
+    namespace = {"pd": pd}
+    exec(source[source.index("def m15_trade_table") : source.index("def performance")], namespace)
+    index = pd.date_range("2026-01-05 12:00", periods=3, freq="15min", tz="UTC")
+    # Long stop/target at 700/1200 and short stop/target at 1300/800 around an entry of 1000.
+    bars = pd.DataFrame({"high": [1200, 1100, 1300], "low": [700, 700, 800]}, index=index)
+    trades = [
+        {"opened_at": start, "timestamp": start + pd.Timedelta(minutes=15), "side": side,
+         "entry_price": "1000", "net_pnl": "-60", "reason": "stop_loss"}
+        for start, side in ((index[0], 1), (index[1], 1), (index[2], -1))
+    ]
+    settings = SimpleNamespace(stop_points=300, take_points=200, point_size=1)
+    table = namespace["m15_trade_table"](trades, bars, settings, "America/Sao_Paulo")
+    assert table.both_touched.tolist() == [True, False, True]
+
+
 def test_local_bootstrap_uses_checkout_without_installing(cell_source, monkeypatch, tmp_path):
     (tmp_path / "backtest").mkdir()
     examples = tmp_path / "examples"
