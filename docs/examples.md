@@ -35,6 +35,15 @@ using M15 bars for execution too and assuming the stop fills first when one bar
 reaches both levels. It reports the results, browses the trades, and groups them
 by signal score, signal candle close minus open, entry time, and channel width.
 
+## RangePositionEA profitable zones
+
+[win_range_position_zones.ipynb](../examples/win_range_position_zones.ipynb)
+([Colab](https://colab.research.google.com/github/fabiomsoares/backtest-py/blob/development-refactor/examples/win_range_position_zones.ipynb))
+studies entry time, signal candle close minus open, and channel width on the M15
+history. It draws 3D zone maps, applies thresholds at signal time, sweeps
+threshold combinations, and picks thresholds using earlier years only. A fast
+simulator is checked trade by trade against the engine inside the notebook.
+
 `RangePositionAlgorithm` and `RangePositionSettings` implement the EA's
 unclamped normalized range score using the N candles preceding the evaluated
 completed candle. They support trend/countertrend, threshold crossing, entry
