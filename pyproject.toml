@@ -38,7 +38,7 @@ api = [
 ]
 test-api = ["httpx>=0.27,<1"]
 test-ui = ["playwright>=1.40,<2"]
-notebook = ["plotly>=5,<7"]
+notebook = ["plotly>=5,<7", "numba>=0.56"]
 cli = ["click>=8.0.0", "rich>=10.0.0"]
 dev = ["pytest>=6.2.0", "black>=21.0", "flake8>=3.9.0", "mypy>=0.910", "pytest-cov>=2.12.0"]
 

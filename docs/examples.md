@@ -44,6 +44,13 @@ history. It draws 3D zone maps, applies thresholds at signal time, sweeps
 threshold combinations, and picks thresholds using earlier years only. A fast
 simulator is checked trade by trade against the engine inside the notebook.
 
+[win_range_position_optimizer.ipynb](../examples/win_range_position_optimizer.ipynb)
+([Colab](https://colab.research.google.com/github/fabiomsoares/backtest-py/blob/development-refactor/examples/win_range_position_optimizer.ipynb))
+backtests a grid of settings (about 5 million by default) on a chosen day or week
+in parallel with numba, ranks the distinct outcomes, shows which values work,
+and runs a weekly walk-forward. `evaluate(candidates, market)` accepts any table
+of settings, so it can serve as the fitness function of a genetic optimizer.
+
 `RangePositionAlgorithm` and `RangePositionSettings` implement the EA's
 unclamped normalized range score using the N candles preceding the evaluated
 completed candle. They support trend/countertrend, threshold crossing, entry

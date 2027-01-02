@@ -56,8 +56,8 @@ class RangePositionSettings:
             value = getattr(self, name)
             if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
                 raise ValueError("{} must be a nonnegative finite Decimal".format(name))
-        if not 0 < self.threshold <= 1:
-            raise ValueError("threshold must be in (0, 1]")
+        if self.threshold <= 0:  # Above 1 requires a close beyond the channel, as in the EA.
+            raise ValueError("threshold must be positive")
         if min(self.volume, self.point_size, self.tick_size) <= 0:
             raise ValueError("volume, point_size and tick_size must be positive")
         for name in ("start", "end", "hard_close"):
